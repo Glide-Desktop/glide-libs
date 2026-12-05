@@ -351,7 +351,9 @@ fn arrows<'a, T: Copy + 'a, L, M: Clone + 'a>(
     paint: &Paint, control: impl Into<Element<'a, M>>, radius: f32, options: &[(T, L)], index: Option<usize>,
     on_select: impl Fn(T) -> M,
 ) -> Element<'a, M> {
-    let pick = |at: Option<usize>| at.filter(|&at| Some(at) != index).map(|at| on_select(options[at].0));
+    let pick = |at: Option<usize>| {
+        at.filter(|&at| Some(at) != index).and_then(|at| options.get(at)).map(|option| on_select(option.0))
+    };
     let last = options.len().checked_sub(1);
     let previous = pick(index.map_or(last, |at| at.checked_sub(1)));
     let next = pick(index.map_or(Some(0), |at| (at + 1 < options.len()).then_some(at + 1)));

@@ -264,6 +264,7 @@ impl<M: Clone> Shell<M> {
         }
         self.popup.take_if(|popup| !popup.reveal.is_open() && !popup.reveal.is_visible(duration));
         self.closing.take_if(|dialog| !dialog.reveal.is_visible(duration));
+        self.toast.take_if(|toast| toast.expired(Instant::now()));
     }
 }
 
@@ -566,7 +567,8 @@ impl<A: App> Host<A> {
     }
 
     fn on_popup(&mut self, event: menu::Event) -> Task<Event<A::Message>> {
-        let Some(popup) = self.shell.popup.as_mut() else { return Task::none() };
+        // A closing popup is still drawn; ignore its rows so a pick cannot fire twice.
+        let Some(popup) = self.shell.popup.as_mut().filter(|popup| popup.reveal.is_open()) else { return Task::none() };
         match event {
             menu::Event::Hovered(index) => popup.selected = Some(index),
             menu::Event::Dismiss => self.shell.close_menu(),

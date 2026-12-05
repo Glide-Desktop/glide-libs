@@ -78,10 +78,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ContextArea<'_, M
             shell,
             viewport,
         );
+        // Capture so an enclosing ContextArea does not open its menu for the same press.
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && !shell.is_event_captured()
             && let Some(position) = cursor.position_over(layout.bounds())
         {
             shell.publish((self.on_right_press)(position));
+            shell.capture_event();
         }
     }
 }

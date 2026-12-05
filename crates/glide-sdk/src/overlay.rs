@@ -168,6 +168,7 @@ pub struct FinderRow {
 
 #[must_use]
 pub fn finder_window(count: usize, selected: usize) -> std::ops::Range<usize> {
+    let selected = selected.min(count.saturating_sub(1));
     let start = (selected + 1).saturating_sub(FINDER_ROWS);
     start..(start + FINDER_ROWS).min(count)
 }

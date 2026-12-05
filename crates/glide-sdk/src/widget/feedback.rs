@@ -87,7 +87,8 @@ pub fn count_badge<'a, M: 'a>(paint: &Paint, count: u32) -> Element<'a, M> {
         .style(move |_| style::rounded(paint.acc_bg(), R_ROUND))
     })
     .from(0.0)
-    .scale(|value| 0.6 + 0.4 * value.clamp(0.0, 1.2))
+    // Settled at 0 means count is 0: draw nothing instead of a shrunken "0".
+    .scale(|value| if value <= 0.0 { 0.0 } else { 0.6 + 0.4 * value.clamp(0.0, 1.2) })
     .into()
 }
 

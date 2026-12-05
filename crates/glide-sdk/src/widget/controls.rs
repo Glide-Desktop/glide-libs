@@ -401,6 +401,9 @@ struct Slider<'a, M> {
 
 fn nudge(range: &RangeInclusive<f32>, value: f32, step: f32, key: Named) -> Option<f32> {
     let (start, end) = (*range.start(), *range.end());
+    if start.is_nan() || end.is_nan() || start > end {
+        return None;
+    }
     let unit = if step > 0.0 { step } else { (end - start) / 20.0 };
     let next = match key {
         Named::ArrowLeft | Named::ArrowDown => value - unit,
@@ -428,7 +431,7 @@ impl<M> Slider<'_, M> {
         let (start, end) = (*self.range.start(), *self.range.end());
         let fraction = ((x - bounds.x - THUMB / 2.0) / (bounds.width - THUMB).max(1.0)).clamp(0.0, 1.0);
         let value = start + fraction * (end - start);
-        if self.step > 0.0 {
+        if self.step > 0.0 && start <= end {
             ((value - start) / self.step).round().mul_add(self.step, start).clamp(start, end)
         } else {
             value
@@ -460,7 +463,10 @@ impl<M: Clone> canvas::Program<M> for Slider<'_, M> {
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
                 return publish(position.x).map(|message| Action::publish(message).and_capture());
             }
-            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.dragging => {
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Window(window::Event::Unfocused)
+                if state.dragging =>
+            {
                 state.dragging = false;
                 return Some(self.on_release.clone().map_or_else(Action::request_redraw, Action::publish));
             }

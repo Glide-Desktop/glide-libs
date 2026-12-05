@@ -14,8 +14,9 @@ const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const LAUNCHER_ENTRY: &str = "com.canonical.Unity.LauncherEntry";
 const INLINE_REPLY: &str = "inline-reply";
 
+static BUS: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+
 fn bus() -> zbus::Result<zbus::blocking::Connection> {
-    static BUS: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
     let mut slot = BUS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(connection) = slot.as_ref() {
         return Ok(connection.clone());
@@ -23,6 +24,17 @@ fn bus() -> zbus::Result<zbus::blocking::Connection> {
     let connection = zbus::blocking::Connection::session()?;
     *slot = Some(connection.clone());
     Ok(connection)
+}
+
+/// Same shared connection as `bus`, but connects without blocking the async executor.
+async fn async_bus() -> zbus::Result<zbus::Connection> {
+    let cached = BUS.lock().unwrap_or_else(PoisonError::into_inner).as_ref().map(|c| c.inner().clone());
+    if let Some(connection) = cached {
+        return Ok(connection);
+    }
+    let connection = zbus::Connection::session().await?;
+    let mut slot = BUS.lock().unwrap_or_else(PoisonError::into_inner);
+    Ok(slot.get_or_insert_with(|| connection.into()).inner().clone())
 }
 
 fn shell_call<B, R>(method: &str, body: &B) -> zbus::Result<R>
@@ -320,7 +332,7 @@ impl Notification {
 }
 
 pub async fn notify(notification: Notification) -> zbus::Result<u32> {
-    let connection = bus()?.into_inner();
+    let connection = async_bus().await?;
     let name = if notification.app_name.is_empty() { &notification.app_id } else { &notification.app_name };
     let reply = connection
         .call_method(
@@ -344,7 +356,7 @@ pub async fn notify(notification: Notification) -> zbus::Result<u32> {
 }
 
 pub async fn withdraw(id: u32) -> zbus::Result<()> {
-    let connection = bus()?.into_inner();
+    let connection = async_bus().await?;
     connection
         .call_method(Some(NOTIFICATIONS), NOTIFICATIONS_PATH, Some(NOTIFICATIONS), "CloseNotification", &(id,))
         .await?;
@@ -513,7 +525,13 @@ impl Dock {
 }
 
 fn object_segment(desktop_id: &str) -> String {
-    desktop_id.trim_end_matches(".desktop").chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect()
+    let segment: String = desktop_id
+        .trim_end_matches(".desktop")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    // An empty element would leave a trailing '/', which is not a valid object path.
+    if segment.is_empty() { "_".into() } else { segment }
 }
 
 #[cfg(test)]
@@ -579,5 +597,6 @@ mod tests {
             zbus::zvariant::ObjectPath::try_from(format!("/org/glide/LauncherEntry/{}", object_segment("my-app")))
                 .is_ok()
         );
+        assert_eq!(object_segment(".desktop"), "_");
     }
 }

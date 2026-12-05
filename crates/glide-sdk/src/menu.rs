@@ -685,12 +685,14 @@ pub fn width<M>(items: &[Item<M>], least: f32) -> f32 {
     let row_padding = 2.0 * SP2;
     let card = 2.0 * SP1 + 2.0;
     let scrollbar = 6.0 + SP1;
+    // A NaN or oversized least would make clamp panic.
+    let least = if least.is_nan() { 0.0 } else { least.clamp(0.0, MAX_WIDTH) };
     (widest + mark + SP2 + row_padding + card + scrollbar + SP1).ceil().clamp(least, MAX_WIDTH)
 }
 
 #[must_use]
 pub fn place(at: Point, height: f32, width: f32, window: Size, may_flip: bool) -> (Point, Size) {
-    let width = width.min(window.width - 2.0 * SP2);
+    let width = width.min(window.width - 2.0 * SP2).max(0.0);
     let x = if may_flip && at.x + width > window.width - SP2 { at.x - width } else { at.x };
     let x = x.min(window.width - width - SP2).max(SP2);
     let below = window.height - at.y - SP2;
@@ -710,11 +712,11 @@ pub fn place(at: Point, height: f32, width: f32, window: Size, may_flip: bool) -
 #[must_use]
 pub fn cascade(parent: (Point, Size), row_top: f32, height: f32, width: f32, window: Size) -> (Point, Size) {
     let (origin, size) = parent;
-    let width = width.min(window.width - 2.0 * SP2);
+    let width = width.min(window.width - 2.0 * SP2).max(0.0);
     let right = origin.x + size.width + CASCADE_GAP;
     let x = if right + width <= window.width - SP2 { right } else { origin.x - CASCADE_GAP - width };
     let x = x.min(window.width - width - SP2).max(SP2);
-    let height = height.min(window.height - 2.0 * SP2);
+    let height = height.min(window.height - 2.0 * SP2).max(0.0);
     let y = (origin.y + row_top).min(window.height - height - SP2).max(SP2);
     (Point::new(x, y), Size::new(width, height))
 }
@@ -743,7 +745,8 @@ fn card_layer<'a, E: Clone + 'a>(
     paint: &Paint, rows: Vec<Element<'a, E>>, id: &'static str, at: Point, size: Size, progress: f32,
     dismiss: Option<E>,
 ) -> Element<'a, E> {
-    let content = overlay_scrollable(paint, iced::widget::column(rows)).id(id).height(size.height - 2.0 * SP1 - 2.0);
+    let content =
+        overlay_scrollable(paint, iced::widget::column(rows)).id(id).height((size.height - 2.0 * SP1 - 2.0).max(0.0));
     let card = container(popover(paint, content)).width(size.width);
     let scale = component::POPOVER_CLOSED_SCALE + (1.0 - component::POPOVER_CLOSED_SCALE) * progress;
     let card = pin(widgets::scale(card, scale)).x(at.x).y(at.y + (1.0 - progress) * component::POPOVER_RISE);
@@ -1130,6 +1133,8 @@ mod tests {
         assert_eq!(width(&[Item::action("x", Command::New)], 200.0), 200.0);
         let huge = vec![Item::action("x".repeat(400), Command::New)];
         assert_eq!(width(&huge, 200.0), MAX_WIDTH);
+        assert_eq!(width(&huge, f32::NAN), MAX_WIDTH);
+        assert_eq!(width(&[Item::action("x", Command::New)], 900.0), MAX_WIDTH);
     }
 
     #[test]

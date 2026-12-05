@@ -518,8 +518,8 @@ fn dragged(start: CropRect, grip: Grip, dx: f32, dy: f32, ratio: Option<f32>) ->
     let (mut left, mut top, mut right, mut bottom) = (start.x, start.y, start.x + start.w, start.y + start.h);
     match grip {
         Grip::Move => {
-            let x = (start.x + dx).clamp(0.0, 1.0 - start.w);
-            let y = (start.y + dy).clamp(0.0, 1.0 - start.h);
+            let x = (start.x + dx).clamp(0.0, (1.0 - start.w).max(0.0));
+            let y = (start.y + dy).clamp(0.0, (1.0 - start.h).max(0.0));
             return CropRect { x, y, ..start };
         }
         Grip::North => top += dy,
@@ -531,10 +531,11 @@ fn dragged(start: CropRect, grip: Grip, dx: f32, dy: f32, ratio: Option<f32>) ->
         Grip::SouthEast => (bottom, right) = (bottom + dy, right + dx),
         Grip::SouthWest => (bottom, left) = (bottom + dy, left + dx),
     }
-    left = left.clamp(0.0, right - MIN_CROP);
-    top = top.clamp(0.0, bottom - MIN_CROP);
-    right = right.clamp(left + MIN_CROP, 1.0);
-    bottom = bottom.clamp(top + MIN_CROP, 1.0);
+    // Bounds are forced into order (NaN included) so a far drag past the opposite edge cannot panic clamp.
+    left = left.clamp(0.0, (right - MIN_CROP).max(0.0));
+    top = top.clamp(0.0, (bottom - MIN_CROP).max(0.0));
+    right = right.clamp((left + MIN_CROP).min(1.0), 1.0);
+    bottom = bottom.clamp((top + MIN_CROP).min(1.0), 1.0);
     let mut rect = CropRect { x: left, y: top, w: right - left, h: bottom - top };
     if let Some(ratio) = ratio {
         let vertical = matches!(grip, Grip::North | Grip::South);
@@ -573,10 +574,13 @@ impl<M> canvas::Program<M> for CropOverlay<'_, M> {
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 let (grip, origin, start) = state.grip?;
+                if bounds.width <= 0.0 || bounds.height <= 0.0 {
+                    return None;
+                }
                 let point = cursor.position_from(bounds.position())?;
                 let dx = (point.x - origin.x) / bounds.width;
                 let dy = (point.y - origin.y) / bounds.height;
-                let ratio = self.ratio.map(|ratio| ratio / self.aspect.max(0.01));
+                let ratio = self.ratio.map(|ratio| ratio / self.aspect.max(0.01)).filter(|r| r.is_finite() && *r > 0.0);
                 Some(Action::publish((self.on_change)(dragged(start, grip, dx, dy, ratio))).and_capture())
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.grip.is_some() => {
@@ -768,6 +772,8 @@ mod tests {
         assert!((squared.w - squared.h).abs() < 1e-5 && squared.w > 0.0);
         let tiny = dragged(start, Grip::NorthWest, 2.0, 2.0, None);
         assert!(tiny.w >= MIN_CROP - 1e-6 && tiny.h >= MIN_CROP - 1e-6);
+        let crossed = dragged(start, Grip::SouthEast, -2.0, -2.0, None);
+        assert!(crossed.x >= 0.0 && crossed.w >= MIN_CROP - 1e-6 && crossed.h >= MIN_CROP - 1e-6);
     }
 
     #[test]
