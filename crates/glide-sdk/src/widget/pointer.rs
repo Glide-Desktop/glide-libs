@@ -78,13 +78,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ContextArea<'_, M
             shell,
             viewport,
         );
-        // Capture so an enclosing ContextArea does not open its menu for the same press.
         if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
-            && !shell.is_event_captured()
             && let Some(position) = cursor.position_over(layout.bounds())
         {
             shell.publish((self.on_right_press)(position));
-            shell.capture_event();
         }
     }
 }
@@ -127,4 +124,39 @@ impl<T> Operation<T> for Reveal {
 
 pub fn reveal<T: Send + 'static>(target: Id, top: f32, bottom: f32) -> Task<T> {
     iced::advanced::widget::operate(Reveal { target, top, bottom })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::Size;
+    use iced::advanced::layout;
+    use iced::widget::{Space, mouse_area};
+
+    #[test]
+    fn right_press_reaches_context_area_after_child_captures_it() {
+        let child = mouse_area(Space::new().width(100).height(100)).on_right_press(1);
+        let mut element: Element<'_, u8> = context_area(child, |_| 2).into();
+        let mut tree = Tree::new(&element);
+        let renderer =
+            iced::Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let node = element.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(100.0, 100.0)),
+        );
+        let mut messages = Vec::new();
+        let mut shell = Shell::new(&mut messages);
+        element.as_widget_mut().update(
+            &mut tree,
+            &Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+            Layout::new(&node),
+            mouse::Cursor::Available(Point::new(20.0, 20.0)),
+            &renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut shell,
+            &Rectangle::with_size(Size::new(100.0, 100.0)),
+        );
+        assert_eq!(messages, [1, 2]);
+    }
 }
