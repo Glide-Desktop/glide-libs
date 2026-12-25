@@ -17,7 +17,8 @@ use crate::overlay::{self, Answer, Dialog, Toast};
 use crate::widget::separator;
 use crate::window::{self, Action, Header, Window};
 
-const TICK: Duration = Duration::from_secs(1);
+/// Only for the light and dark schedule: every tick redraws the app, even an idle one.
+const TICK: Duration = Duration::from_secs(30);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Chrome {

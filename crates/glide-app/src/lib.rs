@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use glide_theme::{Accent, Appearance};
-use zbus::zvariant::OwnedValue;
+use zbus::OwnedVariant;
 
 pub mod activation;
 pub mod chooser;
@@ -36,7 +36,7 @@ pub struct Look {
     pub active_workspace: u32,
 }
 
-fn get<T: TryFrom<OwnedValue>>(properties: &HashMap<String, OwnedValue>, key: &str) -> Option<T> {
+fn get<T: TryFrom<OwnedVariant>>(properties: &HashMap<String, OwnedVariant>, key: &str) -> Option<T> {
     T::try_from(properties.get(key)?.try_clone().ok()?).ok()
 }
 
@@ -46,7 +46,7 @@ fn non_empty(text: Option<String>) -> Option<String> {
 
 impl Look {
     #[must_use]
-    pub fn from_properties(properties: &HashMap<String, OwnedValue>) -> Option<Self> {
+    pub fn from_properties(properties: &HashMap<String, OwnedVariant>) -> Option<Self> {
         Some(Self {
             appearance: Appearance::from_key(&get::<String>(properties, "Appearance")?)?,
             accent: Accent::from_key(&get::<String>(properties, "Accent")?).unwrap_or_default(),
@@ -68,7 +68,7 @@ pub fn look_changes() -> UnboundedReceiver<Look> {
         let mut backoff = RETRY;
         while !sender.is_closed() {
             let started = std::time::Instant::now();
-            match zbus::blocking::Connection::session() {
+            match glide_bus::Connection::session() {
                 Ok(connection) => match follow(&connection, &sender) {
                     Ok(()) => return,
                     Err(err) => tracing::debug!("stopped following the Glide shell look: {err}"),
@@ -92,13 +92,13 @@ const DBUS: &str = "org.freedesktop.DBus";
 const PROPERTIES: &str = "org.freedesktop.DBus.Properties";
 
 pub(crate) fn owner_rule(name: &str) -> zbus::Result<zbus::MatchRule<'_>> {
-    Ok(zbus::MatchRule::builder()
+    zbus::MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
-        .sender(DBUS)?
-        .interface(DBUS)?
-        .member("NameOwnerChanged")?
-        .arg(0, name)?
-        .build())
+        .sender(DBUS)
+        .interface(DBUS)
+        .member("NameOwnerChanged")
+        .arg(0, name)
+        .build()
 }
 
 pub(crate) fn owner_change(message: &zbus::Message) -> Option<(String, bool)> {
@@ -113,7 +113,7 @@ pub(crate) fn owner_change(message: &zbus::Message) -> Option<(String, bool)> {
 }
 
 struct Follower<'a> {
-    properties: zbus::blocking::fdo::PropertiesProxy<'a>,
+    properties: glide_bus::fdo::PropertiesProxy<'a>,
     interface: zbus::names::InterfaceName<'a>,
     sender: &'a UnboundedSender<Look>,
     last: Option<Look>,
@@ -145,29 +145,26 @@ fn changed_properties(message: &zbus::Message) -> bool {
         && header.member().is_some_and(|member| member.as_str() == "PropertiesChanged")
         && message
             .body()
-            .deserialize::<(String, HashMap<String, OwnedValue>, Vec<String>)>()
+            .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
             .is_ok_and(|(interface, _, _)| interface == INTERFACE)
 }
 
-fn follow(connection: &zbus::blocking::Connection, sender: &UnboundedSender<Look>) -> zbus::Result<()> {
-    let messages = zbus::blocking::MessageIterator::from(connection);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+fn follow(connection: &glide_bus::Connection, sender: &UnboundedSender<Look>) -> zbus::Result<()> {
+    let messages = glide_bus::MessageIterator::from(connection);
+    let dbus = glide_bus::fdo::DBusProxy::new(connection)?;
     dbus.add_match_rule(owner_rule(BUS_NAME)?)?;
     dbus.add_match_rule(
         zbus::MatchRule::builder()
             .msg_type(zbus::message::Type::Signal)
-            .sender(BUS_NAME)?
-            .path(PATH)?
-            .interface(PROPERTIES)?
-            .member("PropertiesChanged")?
-            .arg(0, INTERFACE)?
-            .build(),
+            .sender(BUS_NAME)
+            .path(PATH)
+            .interface(PROPERTIES)
+            .member("PropertiesChanged")
+            .arg(0, INTERFACE)
+            .build()?,
     )?;
     let mut follower = Follower {
-        properties: zbus::blocking::fdo::PropertiesProxy::builder(connection)
-            .destination(BUS_NAME)?
-            .path(PATH)?
-            .build()?,
+        properties: glide_bus::fdo::PropertiesProxy::builder(connection).destination(BUS_NAME)?.path(PATH)?.build()?,
         interface: zbus::names::InterfaceName::try_from(INTERFACE)?,
         sender,
         last: None,
@@ -195,24 +192,24 @@ fn follow(connection: &zbus::blocking::Connection, sender: &UnboundedSender<Look
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zbus::zvariant::Value;
+    use zbus::Variant;
 
-    fn owned(value: Value<'_>) -> OwnedValue {
-        OwnedValue::try_from(value).expect("plain values are owned")
+    fn owned(value: Variant<'_>) -> OwnedVariant {
+        OwnedVariant::try_from(value).expect("plain values are owned")
     }
 
     #[test]
     fn a_full_property_set_becomes_a_look() {
         let properties = HashMap::from([
-            ("Appearance".to_string(), owned(Value::from("light"))),
-            ("Accent".to_string(), owned(Value::from("teal"))),
-            ("Language".to_string(), owned(Value::from("uk"))),
-            ("AnimationScale".to_string(), owned(Value::from(0.5_f64))),
-            ("ReducedMotion".to_string(), owned(Value::from(false))),
-            ("FontFamily".to_string(), owned(Value::from(""))),
-            ("IconTheme".to_string(), owned(Value::from("Papirus"))),
-            ("Locked".to_string(), owned(Value::from(true))),
-            ("ActiveWorkspace".to_string(), owned(Value::from(2_u32))),
+            ("Appearance".to_string(), owned(Variant::from("light"))),
+            ("Accent".to_string(), owned(Variant::from("teal"))),
+            ("Language".to_string(), owned(Variant::from("uk"))),
+            ("AnimationScale".to_string(), owned(Variant::from(0.5_f64))),
+            ("ReducedMotion".to_string(), owned(Variant::from(false))),
+            ("FontFamily".to_string(), owned(Variant::from(""))),
+            ("IconTheme".to_string(), owned(Variant::from("Papirus"))),
+            ("Locked".to_string(), owned(Variant::from(true))),
+            ("ActiveWorkspace".to_string(), owned(Variant::from(2_u32))),
         ]);
         let look = Look::from_properties(&properties).expect("look");
         assert_eq!(look.appearance, Appearance::Light);

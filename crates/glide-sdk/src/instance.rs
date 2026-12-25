@@ -1,7 +1,7 @@
 use std::sync::{Mutex, OnceLock, PoisonError};
 
+use glide_bus::Connection;
 use iced::futures::channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
-use zbus::blocking::Connection;
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 
 pub const INTERFACE: &str = "org.glide.Instance1";
@@ -51,15 +51,15 @@ pub fn launch_token() -> String {
 }
 
 #[must_use]
-pub fn claim_on(builder: zbus::blocking::connection::Builder<'_>, name: &str, args: &[String], token: &str) -> Claim {
+pub fn claim_on(builder: glide_bus::connection::Builder<'_>, name: &str, args: &[String], token: &str) -> Claim {
     let path = object_path(name);
     let (sender, receiver) = unbounded();
     let Ok(connection) =
-        builder.serve_at(path.as_str(), Instance { sender }).and_then(zbus::blocking::connection::Builder::build)
+        builder.serve_at(path.as_str(), Instance { sender }).and_then(glide_bus::connection::Builder::build)
     else {
         return Claim::Alone;
     };
-    match connection.request_name_with_flags(name, RequestNameFlags::DoNotQueue.into()) {
+    match connection.request_name_with_flags(name, RequestNameFlags::DO_NOT_QUEUE) {
         Ok(RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) => {
             let _ = HELD.set(Held { _connection: connection, receiver: Mutex::new(Some(receiver)) });
             Claim::First
@@ -81,7 +81,7 @@ fn forward(connection: &Connection, name: &str, path: &str, args: &[String], tok
 
 #[must_use]
 pub fn claim(name: &str, args: &[String], token: &str) -> Claim {
-    match zbus::blocking::connection::Builder::session() {
+    match glide_bus::connection::Builder::session() {
         Ok(builder) => claim_on(builder, name, args, token),
         Err(_) => Claim::Alone,
     }
@@ -119,7 +119,7 @@ mod tests {
             let _ = std::io::BufReader::new(out).read_line(&mut address);
         }
         let address = address.trim().to_string();
-        let builder = || zbus::blocking::connection::Builder::address(address.as_str()).expect("address");
+        let builder = || glide_bus::connection::Builder::address(address.as_str()).expect("address");
         let name = "org.glide.InstanceTest";
         assert_eq!(claim_on(builder(), name, &[], ""), Claim::First);
         let args = vec!["power".to_string()];

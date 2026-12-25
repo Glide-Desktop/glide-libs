@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 
-use zbus::zvariant::{ObjectPath, OwnedValue, Structure, StructureBuilder, Value};
+use zbus::wire::StructureBuilder;
+use zbus::{ObjectPath, OwnedVariant, Structure, Variant};
 
 pub const PATH: &str = "/org/glide/Quicklist";
 const ENTRY_PATH: &str = "/com/canonical/unity/launcherentry/glide";
 const ENTRY_INTERFACE: &str = "com.canonical.Unity.LauncherEntry";
 
 type Sink = Box<dyn Fn(usize) + Send + Sync>;
-type Layout = (i32, HashMap<String, Value<'static>>, Vec<Value<'static>>);
+type Layout = (i32, HashMap<String, Variant<'static>>, Vec<Variant<'static>>);
 
 pub struct QuickMenu {
     labels: Vec<String>,
@@ -20,18 +21,18 @@ impl QuickMenu {
         Self { labels, sink: Box::new(sink) }
     }
 
-    fn properties(&self, id: i32) -> HashMap<String, Value<'static>> {
+    fn properties(&self, id: i32) -> HashMap<String, Variant<'static>> {
         let mut props = HashMap::new();
         if id == 0 {
-            props.insert("children-display".to_string(), Value::from("submenu"));
+            props.insert("children-display".to_string(), Variant::from("submenu"));
             return props;
         }
         if let Some(label) =
             id.checked_sub(1).and_then(|index| usize::try_from(index).ok()).and_then(|index| self.labels.get(index))
         {
-            props.insert("label".to_string(), Value::from(crate::menubar::escape_mnemonics(label)));
-            props.insert("enabled".to_string(), Value::from(true));
-            props.insert("visible".to_string(), Value::from(true));
+            props.insert("label".to_string(), Variant::from(crate::menubar::escape_mnemonics(label)));
+            props.insert("enabled".to_string(), Variant::from(true));
+            props.insert("visible".to_string(), Variant::from(true));
         }
         props
     }
@@ -40,7 +41,7 @@ impl QuickMenu {
         StructureBuilder::new()
             .add_field(id)
             .add_field(self.properties(id))
-            .add_field(Vec::<Value<'static>>::new())
+            .add_field(Vec::<Variant<'static>>::new())
             .build()
             .ok()
     }
@@ -57,26 +58,26 @@ impl QuickMenu {
         }
         let children = (1..=i32::try_from(self.labels.len()).unwrap_or(0))
             .filter_map(|id| self.node(id))
-            .map(Value::from)
+            .map(Variant::from)
             .collect();
         (1, (0, self.properties(0), children))
     }
 
     fn get_group_properties(
         &self, ids: Vec<i32>, property_names: Vec<String>,
-    ) -> Vec<(i32, HashMap<String, Value<'static>>)> {
+    ) -> Vec<(i32, HashMap<String, Variant<'static>>)> {
         drop(property_names);
         ids.into_iter().map(|id| (id, self.properties(id))).collect()
     }
 
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         self.properties(id)
             .remove(&name)
             .and_then(|value| value.try_to_owned().ok())
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no property {name}")))
     }
 
-    fn event(&self, id: i32, event_id: String, data: OwnedValue, timestamp: u32) {
+    fn event(&self, id: i32, event_id: String, data: OwnedVariant, timestamp: u32) {
         drop((data, timestamp));
         if event_id == "clicked"
             && let Some(index) = id.checked_sub(1).and_then(|index| usize::try_from(index).ok())
@@ -86,7 +87,7 @@ impl QuickMenu {
         }
     }
 
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
         for (id, event_id, data, timestamp) in events {
             self.event(id, event_id, data, timestamp);
         }
@@ -119,9 +120,9 @@ impl QuickMenu {
     }
 }
 
-pub fn announce(connection: &zbus::blocking::Connection, desktop_id: &str) -> zbus::Result<()> {
+pub fn announce(connection: &glide_bus::Connection, desktop_id: &str) -> zbus::Result<()> {
     let path = ObjectPath::try_from(PATH)?;
-    let props = HashMap::from([("quicklist", Value::from(path))]);
+    let props = HashMap::from([("quicklist", Variant::from(path))]);
     connection.emit_signal(
         None::<zbus::names::BusName<'_>>,
         ENTRY_PATH,
@@ -131,7 +132,7 @@ pub fn announce(connection: &zbus::blocking::Connection, desktop_id: &str) -> zb
     )
 }
 
-pub fn keep_announced(connection: &zbus::blocking::Connection, desktop_id: &str) {
+pub fn keep_announced(connection: &glide_bus::Connection, desktop_id: &str) {
     let _ = announce(connection, desktop_id);
     let rule = format!(
         "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged',arg0='{}'",
@@ -140,13 +141,13 @@ pub fn keep_announced(connection: &zbus::blocking::Connection, desktop_id: &str)
     let Ok(rule) = zbus::MatchRule::try_from(rule.as_str()) else {
         return;
     };
-    let watched = zbus::blocking::fdo::DBusProxy::new(connection).map(|bus| bus.add_match_rule(rule).is_ok());
+    let watched = glide_bus::fdo::DBusProxy::new(connection).map(|bus| bus.add_match_rule(rule).is_ok());
     if !matches!(watched, Ok(true)) {
         return;
     }
     let (connection, desktop_id) = (connection.clone(), desktop_id.to_string());
     let _ = std::thread::Builder::new().name("glide-quicklist-announce".into()).spawn(move || {
-        for message in zbus::blocking::MessageIterator::from(&connection).map_while(Result::ok) {
+        for message in glide_bus::MessageIterator::from(&connection).map_while(Result::ok) {
             let header = message.header();
             if header.member().is_none_or(|member| member.as_str() != "NameOwnerChanged") {
                 continue;
@@ -176,9 +177,9 @@ mod tests {
         assert_eq!(root, 0);
         assert!(props.contains_key("children-display"));
         assert_eq!(children.len(), 2);
-        menu.event(2, "clicked".into(), Value::from(0_i32).try_to_owned().expect("owned"), 0);
-        menu.event(9, "clicked".into(), Value::from(0_i32).try_to_owned().expect("owned"), 0);
-        menu.event(1, "hovered".into(), Value::from(0_i32).try_to_owned().expect("owned"), 0);
+        menu.event(2, "clicked".into(), Variant::from(0_i32).try_to_owned().expect("owned"), 0);
+        menu.event(9, "clicked".into(), Variant::from(0_i32).try_to_owned().expect("owned"), 0);
+        menu.event(1, "hovered".into(), Variant::from(0_i32).try_to_owned().expect("owned"), 0);
         assert_eq!(*clicked.lock().expect("lock"), [1]);
     }
 

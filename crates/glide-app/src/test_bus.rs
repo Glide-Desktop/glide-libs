@@ -16,11 +16,11 @@ impl Drop for Daemon {
 }
 
 impl Daemon {
-    pub fn builder(&self) -> zbus::blocking::connection::Builder<'_> {
-        zbus::blocking::connection::Builder::address(self.address.as_str()).expect("a private bus address")
+    pub fn builder(&self) -> glide_bus::connection::Builder<'_> {
+        glide_bus::connection::Builder::address(self.address.as_str()).expect("a private bus address")
     }
 
-    pub fn client(&self) -> zbus::blocking::Connection {
+    pub fn client(&self) -> glide_bus::Connection {
         self.builder().build().expect("a client on the private bus")
     }
 }

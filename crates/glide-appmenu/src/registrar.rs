@@ -7,10 +7,10 @@ use std::{
 };
 
 use zbus::{
+    OwnedObjectPath,
     fdo::{RequestNameFlags, RequestNameReply},
     message::Header,
     object_server::SignalEmitter,
-    zvariant::OwnedObjectPath,
 };
 
 use crate::{
@@ -100,7 +100,7 @@ struct Registrar {
     windows: Arc<Mutex<Windows>>,
     generations: AtomicU64,
     sink: Sink,
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
 }
 
 impl Registrar {
@@ -163,7 +163,7 @@ impl Registrar {
     async fn window_unregistered(emitter: &SignalEmitter<'_>, window_id: u32) -> zbus::Result<()>;
 }
 
-pub fn serve(connection: &zbus::blocking::Connection, sink: Sink) -> anyhow::Result<()> {
+pub fn serve(connection: &glide_bus::Connection, sink: Sink) -> anyhow::Result<()> {
     let windows: Arc<Mutex<Windows>> = Arc::default();
     let registrar = Registrar {
         windows: windows.clone(),
@@ -172,7 +172,7 @@ pub fn serve(connection: &zbus::blocking::Connection, sink: Sink) -> anyhow::Res
         connection: connection.clone(),
     };
     connection.object_server().at(REGISTRAR_PATH, registrar)?;
-    let reply = connection.request_name_with_flags(REGISTRAR_NAME, RequestNameFlags::DoNotQueue.into())?;
+    let reply = connection.request_name_with_flags(REGISTRAR_NAME, RequestNameFlags::DO_NOT_QUEUE)?;
     if !matches!(reply, RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) {
         let _ = connection.object_server().remove::<Registrar, _>(REGISTRAR_PATH);
         anyhow::bail!("{REGISTRAR_NAME} already has an owner ({reply:?}), so Glide gets no registrations");
@@ -181,8 +181,8 @@ pub fn serve(connection: &zbus::blocking::Connection, sink: Sink) -> anyhow::Res
     Ok(())
 }
 
-fn watch_owners(connection: &zbus::blocking::Connection, windows: Arc<Mutex<Windows>>, sink: Sink) {
-    let signals = zbus::blocking::fdo::DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_owner_changed());
+fn watch_owners(connection: &glide_bus::Connection, windows: Arc<Mutex<Windows>>, sink: Sink) {
+    let signals = glide_bus::fdo::DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_owner_changed());
     let signals = match signals {
         Ok(signals) => signals,
         Err(err) => {

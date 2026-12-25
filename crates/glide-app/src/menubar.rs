@@ -6,14 +6,15 @@ use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::protocol::{wl_registry, wl_surface};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
 use wayland_protocols_plasma::appmenu::client::{org_kde_kwin_appmenu, org_kde_kwin_appmenu_manager};
-use zbus::zvariant::{OwnedValue, Structure, StructureBuilder, Value};
+use zbus::wire::StructureBuilder;
+use zbus::{OwnedVariant, Structure, Variant};
 
 pub const PATH: &str = "/MenuBar";
 const INTERFACE: &str = "com.canonical.dbusmenu";
 const MANAGER: &str = "org_kde_kwin_appmenu_manager";
 const CONSUMERS: [&str; 3] = [crate::BUS_NAME, "org.kde.kappmenu", "com.canonical.AppMenu.Registrar"];
 
-type Layout = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+type Layout = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Entry {
@@ -51,7 +52,7 @@ impl Handles {
 #[derive(Clone)]
 pub struct Publisher {
     tree: Arc<Mutex<Tree>>,
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
 }
 
 impl std::fmt::Debug for Publisher {
@@ -69,7 +70,7 @@ pub enum Event {
 
 #[derive(Debug, Default)]
 struct Node {
-    properties: HashMap<String, OwnedValue>,
+    properties: HashMap<String, OwnedVariant>,
     children: Vec<i32>,
     action: Option<u32>,
 }
@@ -98,7 +99,7 @@ struct Build {
     next: i32,
 }
 
-fn owned<'a>(value: impl Into<Value<'a>>) -> Option<OwnedValue> {
+fn owned<'a>(value: impl Into<Variant<'a>>) -> Option<OwnedVariant> {
     value.into().try_to_owned().ok()
 }
 
@@ -154,7 +155,7 @@ impl Tree {
         self.nodes.get(&id)
     }
 
-    fn properties(&self, id: i32) -> HashMap<String, OwnedValue> {
+    fn properties(&self, id: i32) -> HashMap<String, OwnedVariant> {
         self.node(id)
             .map(|node| {
                 node.properties.iter().filter_map(|(key, value)| Some((key.clone(), value.try_clone().ok()?))).collect()
@@ -163,7 +164,7 @@ impl Tree {
     }
 
     fn layout(&self, id: i32, depth: i32) -> Layout {
-        let children: Vec<OwnedValue> = if depth == 0 {
+        let children: Vec<OwnedVariant> = if depth == 0 {
             Vec::new()
         } else {
             self.node(id)
@@ -207,7 +208,7 @@ impl Build {
             *ordinal += 1;
             let mut node = Node::default();
             let mut properties = HashMap::new();
-            let mut insert = |key: &str, value: Option<OwnedValue>| {
+            let mut insert = |key: &str, value: Option<OwnedVariant>| {
                 if let Some(value) = value {
                     properties.insert(key.to_string(), value);
                 }
@@ -264,20 +265,20 @@ impl Server {
 
     fn get_group_properties(
         &self, ids: Vec<i32>, property_names: Vec<String>,
-    ) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+    ) -> Vec<(i32, HashMap<String, OwnedVariant>)> {
         drop(property_names);
         let tree = self.tree();
         ids.into_iter().map(|id| (id, tree.properties(id))).collect()
     }
 
-    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedValue> {
+    fn get_property(&self, id: i32, name: String) -> zbus::fdo::Result<OwnedVariant> {
         self.tree()
             .properties(id)
             .remove(&name)
             .ok_or_else(|| zbus::fdo::Error::InvalidArgs(format!("no property {name}")))
     }
 
-    fn event(&self, id: i32, event_id: String, data: OwnedValue, timestamp: u32) {
+    fn event(&self, id: i32, event_id: String, data: OwnedVariant, timestamp: u32) {
         drop((data, timestamp));
         if event_id != "clicked" {
             return;
@@ -288,7 +289,7 @@ impl Server {
         }
     }
 
-    fn event_group(&self, events: Vec<(i32, String, OwnedValue, u32)>) -> Vec<i32> {
+    fn event_group(&self, events: Vec<(i32, String, OwnedVariant, u32)>) -> Vec<i32> {
         for (id, event_id, data, timestamp) in events {
             self.event(id, event_id, data, timestamp);
         }
@@ -378,9 +379,9 @@ impl Shown {
     }
 }
 
-fn watch_consumers(connection: &zbus::blocking::Connection, shown: &Shown) -> zbus::Result<()> {
-    let messages = zbus::blocking::MessageIterator::from(connection);
-    let dbus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+fn watch_consumers(connection: &glide_bus::Connection, shown: &Shown) -> zbus::Result<()> {
+    let messages = glide_bus::MessageIterator::from(connection);
+    let dbus = glide_bus::fdo::DBusProxy::new(connection)?;
     let mut owned = Vec::new();
     for name in CONSUMERS {
         dbus.add_match_rule(crate::owner_rule(name)?)?;
@@ -488,7 +489,7 @@ fn register(handles: Handles, bus: String, shown: Shown) -> Result<(), String> {
 fn serve(handles: Handles, events: &UnboundedSender<Event>) -> zbus::Result<()> {
     let tree = Arc::new(Mutex::new(Tree::default()));
     let server = Server { tree: Arc::clone(&tree), events: events.clone() };
-    let connection = zbus::blocking::connection::Builder::session()?.serve_at(PATH, server)?.build()?;
+    let connection = glide_bus::connection::Builder::session()?.serve_at(PATH, server)?.build()?;
     let bus = connection.unique_name().map(ToString::to_string).unwrap_or_default();
     let _ = events.unbounded_send(Event::Ready(Publisher { tree, connection: connection.clone() }));
     let shown = Shown { visibility: Arc::default(), events: events.clone() };
@@ -560,7 +561,7 @@ mod tests {
         assert!(tree.rebuild(menu()));
         assert!(!tree.rebuild(menu()), "an unchanged menu keeps its revision");
         let value = owned(tree.structure(0, -1).expect("root")).expect("owned layout");
-        let root = <(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>::try_from(value).expect("dbusmenu node");
+        let root = <(i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)>::try_from(value).expect("dbusmenu node");
         let items = glide_appmenu_like(&root);
         assert_eq!(items, vec![("File".to_string(), 3), ("Help".to_string(), 0)]);
         assert_eq!(tree.node(2).and_then(|node| node.action), Some(7));
@@ -571,11 +572,11 @@ mod tests {
         assert_eq!(tree.revision, 2);
     }
 
-    fn glide_appmenu_like(root: &(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) -> Vec<(String, usize)> {
+    fn glide_appmenu_like(root: &(i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) -> Vec<(String, usize)> {
         root.2
             .iter()
             .filter_map(|child| {
-                <(i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)>::try_from(child.try_clone().ok()?).ok()
+                <(i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)>::try_from(child.try_clone().ok()?).ok()
             })
             .map(|(_, props, children)| {
                 let label = props.get("label").and_then(|value| String::try_from(value.try_clone().ok()?).ok());
@@ -631,7 +632,7 @@ mod tests {
         let tree = Arc::new(Mutex::new(Tree::default()));
         tree.lock().expect("lock").rebuild(menu());
         let server = Server { tree, events: sender };
-        let data = || Value::from(0_i32).try_to_owned().expect("owned");
+        let data = || Variant::from(0_i32).try_to_owned().expect("owned");
         server.event(2, "clicked".into(), data(), 0);
         server.event(1, "clicked".into(), data(), 0);
         server.event(4, "hovered".into(), data(), 0);
@@ -660,7 +661,7 @@ mod tests {
             assert!(fresh.iter().all(|id| *id != close));
         }
         let server = Server { tree, events: sender };
-        let data = || Value::from(0_i32).try_to_owned().expect("owned");
+        let data = || Variant::from(0_i32).try_to_owned().expect("owned");
         server.event(save, "clicked".into(), data(), 0);
         server.event(close, "clicked".into(), data(), 0);
         assert!(matches!(receiver.try_recv(), Ok(Event::Activated(1))), "Save now has action 1");

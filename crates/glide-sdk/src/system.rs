@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::mpsc::{Sender, channel};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use iced::futures::channel::mpsc::{UnboundedReceiver, unbounded};
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 pub use glide_app::integration::{file_uri, open_terminal_tab, show_in_files};
 pub use glide_app::{quicklist, search_provider};
@@ -14,14 +15,17 @@ const NOTIFICATIONS_PATH: &str = "/org/freedesktop/Notifications";
 const LAUNCHER_ENTRY: &str = "com.canonical.Unity.LauncherEntry";
 const INLINE_REPLY: &str = "inline-reply";
 
-static BUS: Mutex<Option<zbus::blocking::Connection>> = Mutex::new(None);
+/// A hung shell must not freeze the app that calls it.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(3);
 
-fn bus() -> zbus::Result<zbus::blocking::Connection> {
+static BUS: Mutex<Option<glide_bus::Connection>> = Mutex::new(None);
+
+fn bus() -> zbus::Result<glide_bus::Connection> {
     let mut slot = BUS.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(connection) = slot.as_ref() {
         return Ok(connection.clone());
     }
-    let connection = zbus::blocking::Connection::session()?;
+    let connection = glide_bus::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()?;
     *slot = Some(connection.clone());
     Ok(connection)
 }
@@ -32,15 +36,15 @@ async fn async_bus() -> zbus::Result<zbus::Connection> {
     if let Some(connection) = cached {
         return Ok(connection);
     }
-    let connection = zbus::Connection::session().await?;
+    let connection = zbus::connection::Builder::session().method_timeout(METHOD_TIMEOUT).build().await?;
     let mut slot = BUS.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(slot.get_or_insert_with(|| connection.into()).inner().clone())
 }
 
 fn shell_call<B, R>(method: &str, body: &B) -> zbus::Result<R>
 where
-    B: serde::Serialize + zbus::zvariant::DynamicType,
-    R: for<'d> zbus::zvariant::DynamicDeserialize<'d>,
+    B: serde::Serialize + zbus::DynamicType,
+    R: for<'d> zbus::wire::DynamicDeserialize<'d>,
 {
     bus()?
         .call_method(Some(glide_app::BUS_NAME), glide_app::PATH, Some(glide_app::INTERFACE), method, body)?
@@ -284,40 +288,42 @@ impl Notification {
         self
     }
 
-    fn hints(&self) -> HashMap<&'static str, Value<'_>> {
+    fn hints(&self) -> HashMap<&'static str, Variant<'_>> {
         let urgency: u8 = match self.urgency {
             Urgency::Low => 0,
             Urgency::Normal => 1,
             Urgency::Critical => 2,
         };
-        let mut hints =
-            HashMap::from([("urgency", Value::from(urgency)), ("desktop-entry", Value::from(self.app_id.as_str()))]);
+        let mut hints = HashMap::from([
+            ("urgency", Variant::from(urgency)),
+            ("desktop-entry", Variant::from(self.app_id.as_str())),
+        ]);
         if let Some(category) = &self.category {
-            hints.insert("category", Value::from(category.as_str()));
+            hints.insert("category", Variant::from(category.as_str()));
         }
         if self.resident {
-            hints.insert("resident", Value::from(true));
+            hints.insert("resident", Variant::from(true));
         }
         if self.transient {
-            hints.insert("transient", Value::from(true));
+            hints.insert("transient", Variant::from(true));
         }
         if let Some(sound) = &self.sound {
-            hints.insert("sound-name", Value::from(sound.as_str()));
+            hints.insert("sound-name", Variant::from(sound.as_str()));
         }
         if self.silent {
-            hints.insert("suppress-sound", Value::from(true));
+            hints.insert("suppress-sound", Variant::from(true));
         }
         if let Some(percent) = self.progress {
-            hints.insert("value", Value::from(i32::from(percent)));
+            hints.insert("value", Variant::from(i32::from(percent)));
         }
         if let Some((_, placeholder)) = &self.reply {
-            hints.insert("x-kde-reply-placeholder-text", Value::from(placeholder.as_str()));
+            hints.insert("x-kde-reply-placeholder-text", Variant::from(placeholder.as_str()));
         }
         if let Some(path) = &self.image_path {
-            hints.insert("image-path", Value::from(path.as_str()));
+            hints.insert("image-path", Variant::from(path.as_str()));
         }
         if let Some(name) = &self.origin_device {
-            hints.insert("x-glide-origin-device", Value::from(name.as_str()));
+            hints.insert("x-glide-origin-device", Variant::from(name.as_str()));
         }
         hints
     }
@@ -416,10 +422,10 @@ pub fn notification_events() -> UnboundedReceiver<NotificationEvent> {
             let connection = bus()?;
             let rule = zbus::MatchRule::builder()
                 .msg_type(zbus::message::Type::Signal)
-                .interface(NOTIFICATIONS)?
-                .path(NOTIFICATIONS_PATH)?
-                .build();
-            for message in zbus::blocking::MessageIterator::for_match_rule(rule, &connection, Some(64))? {
+                .interface(NOTIFICATIONS)
+                .path(NOTIFICATIONS_PATH)
+                .build()?;
+            for message in glide_bus::MessageIterator::for_match_rule(rule, &connection, Some(64))? {
                 let message = message?;
                 let header = message.header();
                 let Some(member) = header.member() else { continue };
@@ -450,13 +456,13 @@ pub struct Badge {
 
 impl Badge {
     #[must_use]
-    pub fn properties(&self) -> HashMap<&'static str, Value<'static>> {
+    pub fn properties(&self) -> HashMap<&'static str, Variant<'static>> {
         HashMap::from([
-            ("progress-visible", Value::from(self.progress.is_some())),
-            ("progress", Value::from(self.progress.unwrap_or(0.0).clamp(0.0, 1.0))),
-            ("count-visible", Value::from(self.count.is_some())),
-            ("count", Value::from(self.count.unwrap_or(0))),
-            ("urgent", Value::from(self.urgent)),
+            ("progress-visible", Variant::from(self.progress.is_some())),
+            ("progress", Variant::from(self.progress.unwrap_or(0.0).clamp(0.0, 1.0))),
+            ("count-visible", Variant::from(self.count.is_some())),
+            ("count", Variant::from(self.count.unwrap_or(0))),
+            ("urgent", Variant::from(self.urgent)),
         ])
     }
 }
@@ -543,8 +549,8 @@ mod tests {
         let notification =
             Notification::new("org.example.Notes", "Saved").urgency(Urgency::Critical).action("open", "Open");
         let hints = notification.hints();
-        assert_eq!(hints["urgency"], Value::from(2_u8));
-        assert_eq!(hints["desktop-entry"], Value::from("org.example.Notes"));
+        assert_eq!(hints["urgency"], Variant::from(2_u8));
+        assert_eq!(hints["desktop-entry"], Variant::from("org.example.Notes"));
         assert_eq!(notification.flat_actions(), vec!["open", "Open"]);
         assert_eq!(notification.timeout_ms, -1, "the server picks the timeout by default");
         assert!(!hints.contains_key("resident"), "unset hints stay out of the map");
@@ -553,7 +559,7 @@ mod tests {
     #[test]
     fn notifications_carry_the_origin_device_separately() {
         let notification = Notification::new("glide-phone", "Pixel: Alice").origin_device("Pixel");
-        assert_eq!(notification.hints()["x-glide-origin-device"], Value::from("Pixel"));
+        assert_eq!(notification.hints()["x-glide-origin-device"], Variant::from("Pixel"));
         assert_eq!(notification.summary, "Pixel: Alice");
     }
 
@@ -566,10 +572,10 @@ mod tests {
             .sound("message-new-instant");
         assert_eq!(notification.flat_actions(), vec![INLINE_REPLY, "Send"]);
         let hints = notification.hints();
-        assert_eq!(hints["x-kde-reply-placeholder-text"], Value::from("Type a reply…"));
-        assert_eq!(hints["value"], Value::from(100_i32), "progress is clamped to a percentage");
-        assert_eq!(hints["resident"], Value::from(true));
-        assert_eq!(hints["sound-name"], Value::from("message-new-instant"));
+        assert_eq!(hints["x-kde-reply-placeholder-text"], Variant::from("Type a reply…"));
+        assert_eq!(hints["value"], Variant::from(100_i32), "progress is clamped to a percentage");
+        assert_eq!(hints["resident"], Variant::from(true));
+        assert_eq!(hints["sound-name"], Variant::from("message-new-instant"));
     }
 
     #[test]
@@ -583,20 +589,17 @@ mod tests {
     #[test]
     fn a_hidden_badge_still_says_so() {
         let props = Badge::default().properties();
-        assert_eq!(props["progress-visible"], Value::from(false));
-        assert_eq!(props["count-visible"], Value::from(false));
+        assert_eq!(props["progress-visible"], Variant::from(false));
+        assert_eq!(props["count-visible"], Variant::from(false));
         let props = Badge { progress: Some(1.7), count: Some(3), urgent: true }.properties();
-        assert_eq!(props["progress"], Value::from(1.0));
-        assert_eq!(props["count"], Value::from(3_i64));
+        assert_eq!(props["progress"], Variant::from(1.0));
+        assert_eq!(props["count"], Variant::from(3_i64));
     }
 
     #[test]
     fn launcher_entry_paths_are_valid_object_paths() {
         assert_eq!(object_segment("org.example.Notes.desktop"), "org_example_Notes");
-        assert!(
-            zbus::zvariant::ObjectPath::try_from(format!("/org/glide/LauncherEntry/{}", object_segment("my-app")))
-                .is_ok()
-        );
+        assert!(zbus::ObjectPath::try_from(format!("/org/glide/LauncherEntry/{}", object_segment("my-app"))).is_ok());
         assert_eq!(object_segment(".desktop"), "_");
     }
 }

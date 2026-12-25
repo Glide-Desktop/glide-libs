@@ -1,6 +1,6 @@
 [package]
 name = "glide-app"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -13,6 +13,7 @@ workspace = true
 test-bus = ["dep:roxmltree"]
 
 [dependencies]
+glide-bus = { path = "../glide-bus" }
 glide-config = { path = "../glide-config" }
 glide-ipc = { path = "../glide-ipc" }
 glide-theme = { path = "../glide-theme" }

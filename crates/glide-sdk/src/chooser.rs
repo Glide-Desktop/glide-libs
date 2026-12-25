@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use glide_app::chooser::{Mode, Request, Response};
 use iced::futures::channel::oneshot;
-use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
+use zbus::{OwnedObjectPath, OwnedVariant, Variant};
 
 const PORTAL: &str = "org.freedesktop.portal.Desktop";
 const PORTAL_PATH: &str = "/org/freedesktop/portal/desktop";
@@ -40,42 +40,42 @@ fn nul_terminated(path: &Path) -> Vec<u8> {
 }
 
 fn portal(ask: &Ask) -> zbus::Result<Chosen> {
-    let connection = zbus::blocking::Connection::session()?;
+    let connection = glide_bus::Connection::session()?;
     let sender =
         connection.unique_name().map(|name| name.trim_start_matches(':').replace('.', "_")).unwrap_or_default();
     let nanos = std::time::SystemTime::UNIX_EPOCH.elapsed().map_or(0, |elapsed| elapsed.subsec_nanos());
     let token = format!("glide_{}_{nanos}", std::process::id());
     let request = format!("{PORTAL_PATH}/request/{sender}/{token}");
-    let response = zbus::blocking::Proxy::new(&connection, PORTAL, request.as_str(), "org.freedesktop.portal.Request")?;
+    let response = glide_bus::Proxy::new(&connection, PORTAL, request.as_str(), "org.freedesktop.portal.Request")?;
     let mut signals = response.receive_signal("Response")?;
-    let chooser = zbus::blocking::Proxy::new(&connection, PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser")?;
+    let chooser = glide_bus::Proxy::new(&connection, PORTAL, PORTAL_PATH, "org.freedesktop.portal.FileChooser")?;
     let folder = ask.folder.as_deref().map(nul_terminated);
-    let mut options: HashMap<&str, Value<'_>> = HashMap::new();
-    options.insert("handle_token", Value::from(token.as_str()));
-    options.insert("modal", Value::from(true));
-    options.insert("accept_label", Value::from(ask.accept.as_str()));
+    let mut options: HashMap<&str, Variant<'_>> = HashMap::new();
+    options.insert("handle_token", Variant::from(token.as_str()));
+    options.insert("modal", Variant::from(true));
+    options.insert("accept_label", Variant::from(ask.accept.as_str()));
     if let Some(folder) = folder.as_deref() {
-        options.insert("current_folder", Value::from(folder));
+        options.insert("current_folder", Variant::from(folder));
     }
     let method = match ask.purpose {
         Purpose::Open => {
-            options.insert("multiple", Value::from(true));
+            options.insert("multiple", Variant::from(true));
             "OpenFile"
         }
         Purpose::Folder => {
-            options.insert("directory", Value::from(true));
+            options.insert("directory", Variant::from(true));
             "OpenFile"
         }
         Purpose::Save => {
             if let Some(name) = &ask.name {
-                options.insert("current_name", Value::from(name.as_str()));
+                options.insert("current_name", Variant::from(name.as_str()));
             }
             "SaveFile"
         }
     };
     let _: OwnedObjectPath = chooser.call(method, &("", ask.title.as_str(), options))?;
     let Some(message) = signals.next() else { return Ok(Chosen::Cancelled) };
-    let (code, results): (u32, HashMap<String, OwnedValue>) = message.body().deserialize()?;
+    let (code, results): (u32, HashMap<String, OwnedVariant>) = message.body().deserialize()?;
     if code != 0 {
         return Ok(Chosen::Cancelled);
     }

@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 
-use zbus::zvariant::{OwnedValue, Value};
+use zbus::{OwnedVariant, Variant};
 
 pub(crate) const GTK_MENUS_INTERFACE: &str = "org.gtk.Menus";
 pub(crate) const GTK_ACTIONS_INTERFACE: &str = "org.gtk.Actions";
@@ -33,7 +33,7 @@ pub enum Toggle {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Activation {
     None,
-    Gtk { action: String, target: Option<OwnedValue> },
+    Gtk { action: String, target: Option<OwnedVariant> },
     DbusMenu(i32),
     Local(u32),
 }
@@ -208,25 +208,25 @@ pub fn format_dbusmenu_shortcut(shortcut: &[Vec<String>]) -> Option<String> {
     join_accel(&modifiers, key)
 }
 
-fn string_of(map: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+fn string_of(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<String> {
     map.get(key).and_then(|value| String::try_from(value.clone()).ok())
 }
 
-fn bool_of(map: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+fn bool_of(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<bool> {
     map.get(key).and_then(|value| bool::try_from(value).ok())
 }
 
-fn pair_of(map: &HashMap<String, OwnedValue>, key: &str) -> Option<(u32, u32)> {
+fn pair_of(map: &HashMap<String, OwnedVariant>, key: &str) -> Option<(u32, u32)> {
     <(u32, u32)>::try_from(map.get(key)?.clone()).ok()
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ActionInfo {
     pub enabled: bool,
-    pub state: Option<OwnedValue>,
+    pub state: Option<OwnedVariant>,
 }
 
-pub(crate) type GtkMenus = HashMap<(u32, u32), Vec<HashMap<String, OwnedValue>>>;
+pub(crate) type GtkMenus = HashMap<(u32, u32), Vec<HashMap<String, OwnedVariant>>>;
 
 pub(crate) type GtkActions = HashMap<String, HashMap<String, ActionInfo>>;
 
@@ -259,12 +259,12 @@ fn described<'a>(actions: &'a GtkActions, action: &str) -> Described<'a> {
     }
 }
 
-fn gtk_toggle(action: Option<&ActionInfo>, target: Option<&OwnedValue>) -> Toggle {
+fn gtk_toggle(action: Option<&ActionInfo>, target: Option<&OwnedVariant>) -> Toggle {
     let Some(state) = action.and_then(|info| info.state.as_ref()) else {
         return Toggle::None;
     };
     match (target, &**state) {
-        (None, Value::Bool(on)) => Toggle::Check(*on),
+        (None, Variant::Bool(on)) => Toggle::Check(*on),
         (Some(target), _) => Toggle::Radio(target == state),
         _ => Toggle::None,
     }
@@ -374,7 +374,7 @@ pub(crate) fn gtk_referenced_groups(menus: &GtkMenus) -> Vec<u32> {
     groups
 }
 
-pub(crate) type DbusMenuNode = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
+pub(crate) type DbusMenuNode = (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>);
 
 #[must_use]
 pub(crate) fn build_dbusmenu(root: &DbusMenuNode) -> Vec<MenuItem> {
@@ -382,7 +382,7 @@ pub(crate) fn build_dbusmenu(root: &DbusMenuNode) -> Vec<MenuItem> {
     build_dbusmenu_children(&root.2, 0, &mut budget)
 }
 
-fn build_dbusmenu_children(children: &[OwnedValue], depth: usize, budget: &mut usize) -> Vec<MenuItem> {
+fn build_dbusmenu_children(children: &[OwnedVariant], depth: usize, budget: &mut usize) -> Vec<MenuItem> {
     if depth > MAX_DEPTH {
         return Vec::new();
     }
@@ -439,11 +439,11 @@ fn build_dbusmenu_node(node: &DbusMenuNode, depth: usize, budget: &mut usize) ->
 mod tests {
     use super::*;
 
-    fn value<'a>(v: impl Into<Value<'a>>) -> OwnedValue {
-        OwnedValue::try_from(v.into()).expect("plain values own cleanly")
+    fn value<'a>(v: impl Into<Variant<'a>>) -> OwnedVariant {
+        OwnedVariant::try_from(v.into()).expect("plain values own cleanly")
     }
 
-    fn entry(pairs: &[(&str, OwnedValue)]) -> HashMap<String, OwnedValue> {
+    fn entry(pairs: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
         pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
     }
 
@@ -504,7 +504,7 @@ mod tests {
         menus
     }
 
-    fn actions(described: &[(&str, bool, Option<OwnedValue>)]) -> GtkActions {
+    fn actions(described: &[(&str, bool, Option<OwnedVariant>)]) -> GtkActions {
         let mut actions = GtkActions::new();
         for (action, enabled, state) in described {
             let (prefix, name) = split_action(action);
@@ -598,9 +598,9 @@ mod tests {
         assert_eq!(gtk_referenced_groups(&sample_menus()), [1]);
     }
 
-    fn node(id: i32, props: &[(&str, OwnedValue)], children: Vec<OwnedValue>) -> OwnedValue {
+    fn node(id: i32, props: &[(&str, OwnedVariant)], children: Vec<OwnedVariant>) -> OwnedVariant {
         let props = entry(props);
-        let structure = zbus::zvariant::StructureBuilder::new()
+        let structure = zbus::wire::StructureBuilder::new()
             .add_field(id)
             .add_field(props)
             .add_field(children)
@@ -651,7 +651,7 @@ mod tests {
     fn a_self_referencing_gtk_menu_builds_quickly_and_finitely() {
         let mut menus = GtkMenus::new();
         menus.insert((0, 0), vec![entry(&[("label", value("_Loop")), (":submenu", value((1u32, 0u32)))])]);
-        let mut looping: Vec<HashMap<String, OwnedValue>> =
+        let mut looping: Vec<HashMap<String, OwnedVariant>> =
             (0..6).map(|_| entry(&[(":section", value((1u32, 0u32)))])).collect();
         looping.push(entry(&[("label", value("Again")), (":submenu", value((1u32, 0u32)))]));
         looping.push(entry(&[("label", value("_Leaf")), ("action", value("app.leaf"))]));

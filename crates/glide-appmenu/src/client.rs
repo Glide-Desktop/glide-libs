@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use zbus::zvariant::{OwnedValue, Signature, Value};
+use zbus::{OwnedVariant, Signature, Variant};
 
 use crate::model::{
     ActionInfo, Activation, DBUSMENU_INTERFACE, DbusMenuNode, GTK_ACTIONS_INTERFACE, GTK_MENUS_INTERFACE, GtkActions,
@@ -31,7 +31,7 @@ enum Request {
     Closed(Source, Activation),
     Changed { sender: String },
     OwnerChanged { name: String, new_owner: String },
-    Reconnected(zbus::blocking::Connection),
+    Reconnected(glide_bus::Connection),
 }
 
 #[derive(Debug, Clone)]
@@ -113,30 +113,28 @@ fn collect_batch(
     (changed, pending)
 }
 
-type GtkMenuReply = (u32, u32, Vec<HashMap<String, OwnedValue>>);
+type GtkMenuReply = (u32, u32, Vec<HashMap<String, OwnedVariant>>);
 
-type Reconnect = fn() -> zbus::Result<zbus::blocking::Connection>;
+type Reconnect = fn() -> zbus::Result<glide_bus::Connection>;
 
 const RECONNECT_FIRST: Duration = Duration::from_secs(1);
 const RECONNECT_LONGEST: Duration = Duration::from_secs(30);
 pub const RETRY_DELAY: Duration = Duration::from_secs(1);
 
-fn session_connection() -> zbus::Result<zbus::blocking::Connection> {
-    zbus::blocking::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()
+fn session_connection() -> zbus::Result<glide_bus::Connection> {
+    glide_bus::connection::Builder::session()?.method_timeout(METHOD_TIMEOUT).build()
 }
 
 pub fn start(sink: Sink, own_registrar: bool) -> anyhow::Result<AppMenuHandle> {
     launch(session_connection()?, sink, own_registrar, Some(session_connection))
 }
 
-pub fn start_on(
-    connection: zbus::blocking::Connection, sink: Sink, own_registrar: bool,
-) -> anyhow::Result<AppMenuHandle> {
+pub fn start_on(connection: glide_bus::Connection, sink: Sink, own_registrar: bool) -> anyhow::Result<AppMenuHandle> {
     launch(connection, sink, own_registrar, None)
 }
 
-fn add_signal_rules(connection: &zbus::blocking::Connection) -> zbus::Result<()> {
-    let bus = zbus::blocking::fdo::DBusProxy::new(connection)?;
+fn add_signal_rules(connection: &glide_bus::Connection) -> zbus::Result<()> {
+    let bus = glide_bus::fdo::DBusProxy::new(connection)?;
     for rule in SIGNAL_RULES {
         if let Ok(rule) = zbus::MatchRule::try_from(rule)
             && let Err(err) = bus.add_match_rule(rule)
@@ -147,14 +145,14 @@ fn add_signal_rules(connection: &zbus::blocking::Connection) -> zbus::Result<()>
     Ok(())
 }
 
-fn serve_registrar(connection: &zbus::blocking::Connection, sink: &Sink) {
+fn serve_registrar(connection: &glide_bus::Connection, sink: &Sink) {
     if let Err(err) = crate::registrar::serve(connection, sink.clone()) {
         tracing::warn!("could not own the app menu registrar: {err}");
     }
 }
 
 fn launch(
-    connection: zbus::blocking::Connection, sink: Sink, own_registrar: bool, reconnect: Option<Reconnect>,
+    connection: glide_bus::Connection, sink: Sink, own_registrar: bool, reconnect: Option<Reconnect>,
 ) -> anyhow::Result<AppMenuHandle> {
     let (tx, rx) = mpsc::channel();
 
@@ -179,7 +177,7 @@ fn launch(
 }
 
 fn listen_forever(
-    mut connection: zbus::blocking::Connection, tx: &mpsc::Sender<Request>, reconnect: Option<Reconnect>,
+    mut connection: glide_bus::Connection, tx: &mpsc::Sender<Request>, reconnect: Option<Reconnect>,
     registrar: Option<&Sink>,
 ) {
     loop {
@@ -223,8 +221,8 @@ fn owner_change(message: &zbus::Message) -> Option<(String, String)> {
     Some((name, new_owner))
 }
 
-fn listen(connection: &zbus::blocking::Connection, tx: &mpsc::Sender<Request>) -> bool {
-    for message in zbus::blocking::MessageIterator::from(connection) {
+fn listen(connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>) -> bool {
+    for message in glide_bus::MessageIterator::from(connection) {
         let Ok(message) = message else {
             continue;
         };
@@ -280,10 +278,10 @@ fn answered(err: &zbus::Error) -> bool {
     matches!(err, zbus::Error::MethodError(..) | zbus::Error::FDO(_))
 }
 
-fn platform_data(token: Option<&str>) -> HashMap<String, OwnedValue> {
+fn platform_data(token: Option<&str>) -> HashMap<String, OwnedVariant> {
     let mut platform = HashMap::new();
     if let Some(token) = token.filter(|token| !token.is_empty())
-        && let Ok(value) = OwnedValue::try_from(Value::from(token))
+        && let Ok(value) = OwnedVariant::try_from(Variant::from(token))
     {
         platform.insert(String::from("desktop-startup-id"), value.clone());
         platform.insert(String::from("activation-token"), value);
@@ -291,7 +289,7 @@ fn platform_data(token: Option<&str>) -> HashMap<String, OwnedValue> {
     platform
 }
 
-fn prime_menus(proxy: &zbus::blocking::Proxy<'_>, ids: &[i32]) -> bool {
+fn prime_menus(proxy: &glide_bus::Proxy<'_>, ids: &[i32]) -> bool {
     if ids.is_empty() {
         return false;
     }
@@ -321,14 +319,14 @@ const fn needs_refresh(delivered: bool, stale: bool) -> bool {
 }
 
 struct Worker {
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
     sink: Sink,
     watched: Vec<Watched>,
     retries: Vec<(Instant, Source)>,
 }
 
 impl Worker {
-    fn new(connection: zbus::blocking::Connection, sink: Sink) -> Self {
+    fn new(connection: glide_bus::Connection, sink: Sink) -> Self {
         Self { connection, sink, watched: Vec::new(), retries: Vec::new() }
     }
 
@@ -389,7 +387,7 @@ impl Worker {
         }
     }
 
-    fn reconnected(&mut self, connection: zbus::blocking::Connection) {
+    fn reconnected(&mut self, connection: glide_bus::Connection) {
         self.connection = connection;
         let mut index = self.watched.len();
         while index > 0 {
@@ -462,7 +460,7 @@ impl Worker {
         };
         let sent = self
             .proxy(bus, path, DBUSMENU_INTERFACE)
-            .and_then(|proxy| proxy.call_noreply("Event", &(*id, "closed", Value::from(0i32), 0u32)));
+            .and_then(|proxy| proxy.call_noreply("Event", &(*id, "closed", Variant::from(0i32), 0u32)));
         if let Err(err) = sent {
             tracing::debug!("could not tell the menu it closed: {err}");
         }
@@ -508,7 +506,7 @@ impl Worker {
         if bus.starts_with(':') {
             return bus.to_string();
         }
-        zbus::blocking::fdo::DBusProxy::new(&self.connection)
+        glide_bus::fdo::DBusProxy::new(&self.connection)
             .ok()
             .and_then(|proxy| {
                 let name = zbus::names::BusName::try_from(bus).ok()?;
@@ -564,8 +562,8 @@ impl Worker {
         }
     }
 
-    fn proxy(&self, bus: &str, path: &str, interface: &str) -> zbus::Result<zbus::blocking::Proxy<'_>> {
-        zbus::blocking::Proxy::new(&self.connection, bus.to_string(), path.to_string(), interface.to_string())
+    fn proxy(&self, bus: &str, path: &str, interface: &str) -> zbus::Result<glide_bus::Proxy<'_>> {
+        glide_bus::Proxy::new(&self.connection, bus.to_string(), path.to_string(), interface.to_string())
     }
 
     fn end_groups(&self, bus: &str, menubar: &str, groups: &[u32]) {
@@ -624,9 +622,9 @@ impl Worker {
 
     fn describe_actions(&self, bus: &str, path: &str) -> Option<HashMap<String, ActionInfo>> {
         let proxy = self.proxy(bus, path, GTK_ACTIONS_INTERFACE).ok()?;
-        let reply: HashMap<String, (bool, Signature, Vec<OwnedValue>)> = proxy.call("DescribeAll", &()).ok()?;
+        let reply: HashMap<String, (bool, Signature, Vec<OwnedVariant>)> = proxy.call("DescribeAll", &()).ok()?;
         let describe =
-            |(enabled, _, mut state): (bool, Signature, Vec<OwnedValue>)| ActionInfo { enabled, state: state.pop() };
+            |(enabled, _, mut state): (bool, Signature, Vec<OwnedVariant>)| ActionInfo { enabled, state: state.pop() };
         Some(reply.into_iter().map(|(name, action)| (name, describe(action))).collect())
     }
 
@@ -658,7 +656,7 @@ impl Worker {
         let Ok(proxy) = self.proxy(bus, path, DBUSMENU_INTERFACE) else {
             return false;
         };
-        if let Err(err) = proxy.call_noreply("Event", &(id, "opened", Value::from(0i32), 0u32)) {
+        if let Err(err) = proxy.call_noreply("Event", &(id, "opened", Variant::from(0i32), 0u32)) {
             tracing::debug!("could not tell the menu it opened: {err}");
         }
         proxy.call::<_, _, bool>("AboutToShow", &(id,)).unwrap_or(false)
@@ -670,7 +668,7 @@ impl Worker {
                 let (prefix, name) = split_action(action);
                 if let Some(path) = action_path(prefix, menubar, app.as_deref(), window.as_deref()) {
                     self.proxy(bus, path, GTK_ACTIONS_INTERFACE).and_then(|proxy| {
-                        let parameter: Vec<OwnedValue> = target.iter().cloned().collect();
+                        let parameter: Vec<OwnedVariant> = target.iter().cloned().collect();
                         proxy.call_noreply("Activate", &(name, parameter, platform_data(token)))
                     })
                 } else {
@@ -680,7 +678,7 @@ impl Worker {
             }
             (Source::DbusMenu { bus, path }, Activation::DbusMenu(id)) => self
                 .proxy(bus, path, DBUSMENU_INTERFACE)
-                .and_then(|proxy| proxy.call_noreply("Event", &(*id, "clicked", Value::from(0i32), 0u32))),
+                .and_then(|proxy| proxy.call_noreply("Event", &(*id, "clicked", Variant::from(0i32), 0u32))),
             _ => Ok(()),
         };
         if let Err(err) = result {
@@ -697,8 +695,8 @@ mod tests {
     fn only_the_bus_itself_may_say_that_a_name_changed_hands() {
         let signal = |sender: &str| {
             zbus::message::Message::signal("/org/freedesktop/DBus", DBUS_INTERFACE, "NameOwnerChanged")
-                .and_then(|builder| builder.sender(sender))
-                .and_then(|builder| builder.build(&("org.example.App", ":1.5", "")))
+                .sender(sender)
+                .build(&("org.example.App", ":1.5", ""))
                 .expect("a signal")
         };
         assert_eq!(owner_change(&signal(DBUS_INTERFACE)), Some(("org.example.App".into(), String::new())));

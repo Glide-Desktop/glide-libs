@@ -634,7 +634,8 @@ pub fn draw_close_glyph_over(
 #[must_use]
 pub fn render_svg(data: &[u8], side: i32) -> Option<Vec<u8>> {
     let side_u32 = square_side(side)?;
-    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
+    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default(), &resvg::usvg::Resolvers::default())
+        .ok()?;
     let intrinsic = tree.size();
     if intrinsic.width() <= 0.0 || intrinsic.height() <= 0.0 {
         return None;

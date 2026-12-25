@@ -76,8 +76,8 @@ fn the_shell_reads_the_exported_menu_bar_and_clicks_come_back_as_action_ids() {
         ],
     }]);
 
-    let probe = zbus::blocking::Connection::session().expect("probe connection");
-    let owners = zbus::blocking::fdo::DBusProxy::new(&probe).expect("bus proxy").list_names().expect("names");
+    let probe = glide_bus::Connection::session().expect("probe connection");
+    let owners = glide_bus::fdo::DBusProxy::new(&probe).expect("bus proxy").list_names().expect("names");
     let bus = owners
         .into_iter()
         .map(|name| name.to_string())

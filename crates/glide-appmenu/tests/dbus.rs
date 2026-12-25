@@ -18,15 +18,16 @@ use std::{
 use glide_appmenu::{
     Activation, AppMenuEvent, MenuItem, PARKED_MENU_LIMIT, REGISTRAR_NAME, REGISTRAR_PATH, Source, Toggle,
 };
-use zbus::zvariant::{OwnedValue, Signature, StructureBuilder, Value};
+use zbus::wire::StructureBuilder;
+use zbus::{OwnedVariant, Signature, Variant};
 
 type Log = Arc<Mutex<Vec<String>>>;
 
-fn owned<'a>(value: impl Into<Value<'a>>) -> OwnedValue {
-    OwnedValue::try_from(value.into()).expect("plain values own cleanly")
+fn owned<'a>(value: impl Into<Variant<'a>>) -> OwnedVariant {
+    OwnedVariant::try_from(value.into()).expect("plain values own cleanly")
 }
 
-fn entry(pairs: &[(&str, OwnedValue)]) -> HashMap<String, OwnedValue> {
+fn entry(pairs: &[(&str, OwnedVariant)]) -> HashMap<String, OwnedVariant> {
     pairs.iter().map(|(k, v)| ((*k).to_string(), v.clone())).collect()
 }
 
@@ -34,7 +35,7 @@ struct FakeMenus;
 
 #[zbus::interface(name = "org.gtk.Menus")]
 impl FakeMenus {
-    fn start(&self, groups: Vec<u32>) -> Vec<(u32, u32, Vec<HashMap<String, OwnedValue>>)> {
+    fn start(&self, groups: Vec<u32>) -> Vec<(u32, u32, Vec<HashMap<String, OwnedVariant>>)> {
         let mut out = Vec::new();
         if groups.contains(&0) {
             out.push((0, 0, vec![entry(&[("label", owned("_File")), (":submenu", owned((1u32, 0u32)))])]));
@@ -62,7 +63,7 @@ struct FakeActions {
 
 #[zbus::interface(name = "org.gtk.Actions")]
 impl FakeActions {
-    fn describe_all(&self) -> HashMap<String, (bool, Signature, Vec<OwnedValue>)> {
+    fn describe_all(&self) -> HashMap<String, (bool, Signature, Vec<OwnedVariant>)> {
         let mut out = HashMap::new();
         match self.prefix {
             "app" => out.insert("quit".to_string(), (true, Signature::Unit, Vec::new())),
@@ -72,7 +73,7 @@ impl FakeActions {
         out
     }
 
-    fn activate(&self, name: String, _parameter: Vec<OwnedValue>, platform: HashMap<String, OwnedValue>) {
+    fn activate(&self, name: String, _parameter: Vec<OwnedVariant>, platform: HashMap<String, OwnedVariant>) {
         let mut log = self.log.lock().expect("log");
         log.push(format!("{}.{name}", self.prefix));
         let token = |key: &str| platform.get(key).and_then(|value| String::try_from(value.clone()).ok());
@@ -86,7 +87,7 @@ struct UnityMenus;
 
 #[zbus::interface(name = "org.gtk.Menus")]
 impl UnityMenus {
-    fn start(&self, groups: Vec<u32>) -> Vec<(u32, u32, Vec<HashMap<String, OwnedValue>>)> {
+    fn start(&self, groups: Vec<u32>) -> Vec<(u32, u32, Vec<HashMap<String, OwnedVariant>>)> {
         let mut out = Vec::new();
         if groups.contains(&0) {
             out.push((0, 0, vec![entry(&[("label", owned("_File")), (":submenu", owned((1u32, 0u32)))])]));
@@ -114,7 +115,7 @@ struct FlakyMenus {
 
 #[zbus::interface(name = "org.gtk.Menus")]
 impl FlakyMenus {
-    fn start(&self, groups: Vec<u32>) -> zbus::fdo::Result<Vec<(u32, u32, Vec<HashMap<String, OwnedValue>>)>> {
+    fn start(&self, groups: Vec<u32>) -> zbus::fdo::Result<Vec<(u32, u32, Vec<HashMap<String, OwnedVariant>>)>> {
         if self.failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
             return Err(zbus::fdo::Error::Failed("the application is still starting".into()));
         }
@@ -128,13 +129,13 @@ struct FakeDbusMenu {
     log: Log,
 }
 
-fn node(id: i32, props: HashMap<String, OwnedValue>, children: Vec<OwnedValue>) -> OwnedValue {
+fn node(id: i32, props: HashMap<String, OwnedVariant>, children: Vec<OwnedVariant>) -> OwnedVariant {
     owned(
         StructureBuilder::new().add_field(id).add_field(props).add_field(children).build().expect("a well-formed node"),
     )
 }
 
-fn file_menu_layout() -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+fn file_menu_layout() -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
     let open = node(7, entry(&[("label", owned("_Open"))]), Vec::new());
     let file = node(3, entry(&[("label", owned("_File")), ("children-display", owned("submenu"))]), vec![open]);
     (1, (0, HashMap::new(), vec![file]))
@@ -144,7 +145,7 @@ fn file_menu_layout() -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue
 impl FakeDbusMenu {
     fn get_layout(
         &self, _parent: i32, _depth: i32, _props: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
         file_menu_layout()
     }
 
@@ -153,7 +154,7 @@ impl FakeDbusMenu {
         false
     }
 
-    fn event(&self, id: i32, event: String, _data: OwnedValue, _timestamp: u32) {
+    fn event(&self, id: i32, event: String, _data: OwnedVariant, _timestamp: u32) {
         self.log.lock().expect("log").push(format!("{id}:{event}"));
     }
 }
@@ -166,7 +167,7 @@ struct HungDbusMenu {
 impl HungDbusMenu {
     fn get_layout(
         &self, _parent: i32, _depth: i32, _props: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
         file_menu_layout()
     }
 
@@ -174,13 +175,13 @@ impl HungDbusMenu {
         false
     }
 
-    async fn event(&self, id: i32, event: String, _data: OwnedValue, _timestamp: u32) {
+    async fn event(&self, id: i32, event: String, _data: OwnedVariant, _timestamp: u32) {
         self.log.lock().expect("log").push(format!("{id}:{event}"));
         std::future::pending::<()>().await;
     }
 }
 
-fn wide_layout() -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+fn wide_layout() -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
     let menus = (1..=4)
         .map(|id| {
             let item = node(id * 10, entry(&[("label", owned("Item"))]), Vec::new());
@@ -198,7 +199,7 @@ struct SlowPrimeDbusMenu {
 impl SlowPrimeDbusMenu {
     fn get_layout(
         &self, _parent: i32, _depth: i32, _props: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
         wide_layout()
     }
 
@@ -207,7 +208,7 @@ impl SlowPrimeDbusMenu {
         std::future::pending::<bool>().await
     }
 
-    fn event(&self, _id: i32, _event: String, _data: OwnedValue, _timestamp: u32) {}
+    fn event(&self, _id: i32, _event: String, _data: OwnedVariant, _timestamp: u32) {}
 }
 
 struct GroupDbusMenu {
@@ -218,7 +219,7 @@ struct GroupDbusMenu {
 impl GroupDbusMenu {
     fn get_layout(
         &self, _parent: i32, _depth: i32, _props: Vec<String>,
-    ) -> (u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>)) {
+    ) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
         wide_layout()
     }
 
@@ -232,13 +233,13 @@ impl GroupDbusMenu {
         (Vec::new(), Vec::new())
     }
 
-    fn event(&self, id: i32, event: String, _data: OwnedValue, _timestamp: u32) {
+    fn event(&self, id: i32, event: String, _data: OwnedVariant, _timestamp: u32) {
         self.log.lock().expect("log").push(format!("{id}:{event}"));
     }
 }
 
-fn session() -> Option<zbus::blocking::Connection> {
-    match zbus::blocking::Connection::session() {
+fn session() -> Option<glide_bus::Connection> {
+    match glide_bus::Connection::session() {
         Ok(connection) => Some(connection),
         Err(err) => {
             eprintln!("no session bus ({err}); skipping");
@@ -437,8 +438,8 @@ impl Drop for PrivateBus {
 }
 
 impl PrivateBus {
-    fn connect(&self) -> zbus::blocking::Connection {
-        zbus::blocking::connection::Builder::address(self.address.as_str())
+    fn connect(&self) -> glide_bus::Connection {
+        glide_bus::connection::Builder::address(self.address.as_str())
             .expect("a private bus address")
             .method_timeout(glide_appmenu::METHOD_TIMEOUT)
             .build()
@@ -470,7 +471,7 @@ fn private_client(
     (handle, rx)
 }
 
-fn dbusmenu_source(server: &zbus::blocking::Connection, path: &str) -> Source {
+fn dbusmenu_source(server: &glide_bus::Connection, path: &str) -> Source {
     Source::DbusMenu { bus: server.unique_name().expect("unique name").to_string(), path: path.into() }
 }
 
@@ -493,7 +494,7 @@ struct FlakyDbusMenu {
 impl FlakyDbusMenu {
     fn get_layout(
         &self, _parent: i32, _depth: i32, _props: Vec<String>,
-    ) -> zbus::fdo::Result<(u32, (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>))> {
+    ) -> zbus::fdo::Result<(u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>))> {
         if self.failures.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
             return Err(zbus::fdo::Error::Failed("the application is busy".into()));
         }
@@ -505,7 +506,7 @@ impl FlakyDbusMenu {
         false
     }
 
-    fn event(&self, id: i32, event: String, _data: OwnedValue, _timestamp: u32) {
+    fn event(&self, id: i32, event: String, _data: OwnedVariant, _timestamp: u32) {
         self.log.lock().expect("log").push(format!("{id}:{event}"));
     }
 }
@@ -628,8 +629,8 @@ fn registrations_after(events: &[AppMenuEvent]) -> HashMap<u32, Source> {
     known
 }
 
-fn registrar(caller: &zbus::blocking::Connection) -> zbus::blocking::Proxy<'_> {
-    zbus::blocking::Proxy::new(caller, REGISTRAR_NAME, REGISTRAR_PATH, "com.canonical.AppMenu.Registrar")
+fn registrar(caller: &glide_bus::Connection) -> glide_bus::Proxy<'_> {
+    glide_bus::Proxy::new(caller, REGISTRAR_NAME, REGISTRAR_PATH, "com.canonical.AppMenu.Registrar")
         .expect("the registrar proxy")
 }
 
@@ -640,7 +641,7 @@ fn a_window_registered_and_unregistered_back_to_back_leaves_nothing_in_the_compo
     let (_handle, rx) = private_client(&bus, true);
     let caller = bus.connect();
     let registrar = registrar(&caller);
-    let menu = zbus::zvariant::ObjectPath::try_from("/menu").expect("an object path");
+    let menu = zbus::ObjectPath::try_from("/menu").expect("an object path");
 
     for window in 1..=WINDOWS {
         registrar.call_noreply("RegisterWindow", &(window, &menu)).expect("register");
@@ -669,7 +670,7 @@ fn a_client_that_leaves_the_bus_takes_its_registered_windows_with_it() {
     let bus = private_bus();
     let (_handle, rx) = private_client(&bus, true);
     let caller = bus.connect();
-    let menu = zbus::zvariant::ObjectPath::try_from("/menu").expect("an object path");
+    let menu = zbus::ObjectPath::try_from("/menu").expect("an object path");
     registrar(&caller).call::<_, _, ()>("RegisterWindow", &(5u32, &menu)).expect("register");
 
     let mut events = Vec::new();
@@ -789,7 +790,7 @@ fn the_registrar_does_not_wait_in_the_queue_behind_another_owner() {
     other.request_name(REGISTRAR_NAME).expect("another registrar owns the name");
     let (_handle, _rx) = private_client(&bus, true);
     let caller = bus.connect();
-    let dbus = zbus::blocking::fdo::DBusProxy::new(&caller).expect("bus proxy");
+    let dbus = glide_bus::fdo::DBusProxy::new(&caller).expect("bus proxy");
     let name = zbus::names::BusName::try_from(REGISTRAR_NAME).expect("a bus name");
     let owner = dbus.get_name_owner(name).expect("the registrar has an owner");
     assert_eq!(owner.as_str(), other.unique_name().expect("unique name").as_str());

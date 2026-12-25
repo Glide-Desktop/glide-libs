@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 pub const INTERFACE: &str = "org.gnome.Shell.SearchProvider2";
 
@@ -64,16 +64,16 @@ impl Provider {
         self.run(&terms)
     }
 
-    fn get_result_metas(&self, identifiers: Vec<String>) -> Vec<HashMap<String, Value<'static>>> {
+    fn get_result_metas(&self, identifiers: Vec<String>) -> Vec<HashMap<String, Variant<'static>>> {
         let known = self.known.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         identifiers
             .iter()
             .filter_map(|id| known.iter().rev().find(|item| &item.id == id))
             .map(|item| {
                 HashMap::from([
-                    ("id".to_string(), Value::from(item.id.clone())),
-                    ("name".to_string(), Value::from(item.name.clone())),
-                    ("description".to_string(), Value::from(item.description.clone())),
+                    ("id".to_string(), Variant::from(item.id.clone())),
+                    ("name".to_string(), Variant::from(item.name.clone())),
+                    ("description".to_string(), Variant::from(item.description.clone())),
                 ])
             })
             .collect()

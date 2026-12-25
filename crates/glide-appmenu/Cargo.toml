@@ -1,12 +1,13 @@
 [package]
 name = "glide-appmenu"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+glide-bus = { path = "../glide-bus" }
 anyhow.workspace = true
 tracing.workspace = true
 zbus.workspace = true

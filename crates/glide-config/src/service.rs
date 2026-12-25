@@ -1,8 +1,10 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use zbus::fdo::Error::{AccessDenied, InvalidArgs};
 
 pub use glide_ipc::config::{BUS_INTERFACE as INTERFACE, BUS_NAME, BUS_PATH as PATH, Values, flatten, nest};
 
@@ -28,24 +30,28 @@ fn encode(values: &Values) -> HashMap<String, String> {
     values.iter().map(|(key, value)| (key.clone(), value.to_string())).collect()
 }
 
+/// A hung daemon must not freeze every app that asks for its settings.
+const METHOD_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub struct Client {
-    connection: zbus::blocking::Connection,
+    connection: glide_bus::Connection,
 }
 
 impl Client {
     pub fn session() -> zbus::Result<Self> {
-        Ok(Self { connection: zbus::blocking::Connection::session()? })
+        let builder = glide_bus::connection::Builder::session()?;
+        Ok(Self { connection: builder.method_timeout(METHOD_TIMEOUT).build()? })
     }
 
     #[must_use]
-    pub const fn on(connection: zbus::blocking::Connection) -> Self {
+    pub const fn on(connection: glide_bus::Connection) -> Self {
         Self { connection }
     }
 
     fn call<B, R>(&self, method: &str, body: &B) -> zbus::Result<R>
     where
-        B: Serialize + zbus::zvariant::DynamicType,
-        R: DeserializeOwned + zbus::zvariant::Type,
+        B: Serialize + zbus::DynamicType,
+        R: DeserializeOwned + zbus::Type,
     {
         self.connection.call_method(Some(BUS_NAME), PATH, Some(INTERFACE), method, body)?.body().deserialize::<R>()
     }
@@ -90,15 +96,24 @@ pub fn load<T: DeserializeOwned + Default>(namespace: &str) -> T {
         .unwrap_or_default()
 }
 
+/// Unreadable stored values are an error here: saving over them would lose what the user had.
+fn edited<T>(stored: &Values, change: impl FnOnce(&mut T)) -> zbus::Result<(T, Values)>
+where
+    T: Serialize + DeserializeOwned + Clone,
+{
+    let before: T = read(stored).map_err(|err| zbus::Error::Failure(format!("unreadable settings: {err}")))?;
+    let mut after = before.clone();
+    change(&mut after);
+    let changed = changed_keys(&before, &after);
+    Ok((after, changed))
+}
+
 pub fn update<T>(namespace: &str, change: impl FnOnce(&mut T)) -> zbus::Result<T>
 where
     T: Serialize + DeserializeOwned + Default + Clone,
 {
     let client = Client::session()?;
-    let before: T = read(&client.get_all(namespace)?).unwrap_or_default();
-    let mut after = before.clone();
-    change(&mut after);
-    let changed = changed_keys(&before, &after);
+    let (after, changed) = edited(&client.get_all(namespace)?, change)?;
     if !changed.is_empty() {
         client.set_many(namespace, &changed)?;
     }
@@ -114,10 +129,19 @@ pub fn known_values(known: &Values, text: &str) -> Values {
 
 pub fn import_legacy(namespace: &str, path: &std::path::Path) {
     let Ok(text) = std::fs::read_to_string(path) else { return };
+    // Left in place when unreadable, so a fixed file is still imported on a later start.
+    if text.parse::<toml::Table>().is_err() {
+        return;
+    }
     let Ok(client) = Client::session() else { return };
     let Ok(known) = client.get_all(namespace) else { return };
     for (key, value) in known_values(&known, &text) {
-        let _ = client.set_many(namespace, &Values::from([(key, value)]));
+        match client.set_many(namespace, &Values::from([(key, value)])) {
+            // A value the daemon refuses will never fit, so it must not hold the rest back.
+            Ok(()) => {}
+            Err(zbus::Error::FDO(err)) if matches!(*err, InvalidArgs(_) | AccessDenied(_)) => {}
+            Err(_) => return,
+        }
     }
     let mut moved = path.as_os_str().to_os_string();
     moved.push(".migrated");
@@ -141,6 +165,15 @@ mod tests {
         let after = Prefs { offer: false, ..before };
         assert_eq!(changed_keys(&before, &after), Values::from([("offer".to_owned(), Value::Bool(false))]));
         assert!(changed_keys(&before, &before).is_empty());
+    }
+
+    #[test]
+    fn a_change_over_unreadable_values_is_refused() {
+        let stored = Values::from([("clear-after".to_owned(), Value::from("soon")), ("offer".to_owned(), true.into())]);
+        assert!(edited(&stored, |prefs: &mut Prefs| prefs.offer = false).is_err());
+        let stored = Values::from([("offer".to_owned(), true.into())]);
+        let (_, changed) = edited(&stored, |prefs: &mut Prefs| prefs.offer = false).expect("readable");
+        assert_eq!(changed, Values::from([("offer".to_owned(), Value::Bool(false))]));
     }
 
     #[test]

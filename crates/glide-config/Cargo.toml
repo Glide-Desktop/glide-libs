@@ -1,12 +1,13 @@
 [package]
 name = "glide-config"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+glide-bus = { path = "../glide-bus" }
 glide-ipc = { path = "../glide-ipc" }
 libc = "0.2"
 serde.workspace = true

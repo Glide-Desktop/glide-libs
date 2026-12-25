@@ -19,8 +19,8 @@ pub fn is_glide_terminal(command: &str) -> bool {
 
 pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-fn session() -> zbus::Result<zbus::blocking::Connection> {
-    zbus::blocking::connection::Builder::session()?.method_timeout(CALL_TIMEOUT).build()
+fn session() -> zbus::Result<glide_bus::Connection> {
+    glide_bus::connection::Builder::session()?.method_timeout(CALL_TIMEOUT).build()
 }
 
 pub fn open_terminal_tab(directory: &Path, argv: &[String], token: &str) -> zbus::Result<()> {
