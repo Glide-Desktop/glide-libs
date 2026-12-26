@@ -97,6 +97,8 @@ pub enum Request {
         multiple: bool,
         #[serde(default)]
         cursor: Option<bool>,
+        #[serde(default)]
+        restore: Option<u64>,
     },
     ScreenShareStop {
         #[serde(default)]
@@ -310,8 +312,13 @@ mod tests {
     #[test]
     fn screen_share_ipc_messages_round_trip() {
         let requests = [
-            Request::ScreenShareStart { app_id: Some("org.example".into()), multiple: true, cursor: Some(true) },
-            Request::ScreenShareStart { app_id: None, multiple: false, cursor: None },
+            Request::ScreenShareStart {
+                app_id: Some("org.example".into()),
+                multiple: true,
+                cursor: Some(true),
+                restore: Some(42),
+            },
+            Request::ScreenShareStart { app_id: None, multiple: false, cursor: None, restore: None },
             Request::ScreenShareStop { stream_id: Some(42) },
             Request::ScreenShareStop { stream_id: None },
             Request::ScreenShareStatus,
