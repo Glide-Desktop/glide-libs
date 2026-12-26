@@ -19,6 +19,7 @@ use iced::{
 };
 
 use super::bare_text_area_style;
+use super::inputs::Rest;
 
 type Inner = iced::Renderer;
 
@@ -29,9 +30,32 @@ pub type EditorContent = Content<EditorRenderer>;
 
 pub const EDITOR_BAR: f32 = 6.0;
 const MIN_THUMB: f32 = 24.0;
+const LONG_DOCUMENT: usize = 5000;
 
 thread_local! {
-    static DRAWN: Cell<Option<View>> = const { Cell::new(None) };
+    static COUNTED: Cell<Option<(Shape, View)>> = const { Cell::new(None) };
+    static DRAWN: Cell<Option<(Shape, View)>> = const { Cell::new(None) };
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Shape {
+    buffer: usize,
+    lines: usize,
+    scroll: cosmic_text::Scroll,
+    size: (Option<f32>, Option<f32>),
+    line_height: f32,
+}
+
+impl Shape {
+    fn of(buffer: &cosmic_text::Buffer) -> Self {
+        Self {
+            buffer: std::ptr::from_ref(buffer).addr(),
+            lines: buffer.lines.len(),
+            scroll: buffer.scroll(),
+            size: buffer.size(),
+            line_height: buffer.metrics().line_height,
+        }
+    }
 }
 
 fn gauge(renderer: &Inner) -> &EditorRenderer {
@@ -106,7 +130,9 @@ impl core_text::Renderer for EditorRenderer {
     }
 
     fn fill_editor(&mut self, editor: &Self::Editor, position: Point, color: Color, clip_bounds: Rectangle) {
-        DRAWN.set(Some(View::of(editor.buffer())));
+        let shape = Shape::of(editor.buffer());
+        let counted = COUNTED.get().filter(|(last, _)| shape.lines > LONG_DOCUMENT && *last == shape);
+        DRAWN.set(Some(counted.unwrap_or_else(|| (shape, View::of(editor.buffer())))));
         core_text::Renderer::fill_editor(&mut self.0, editor, position, color, clip_bounds);
     }
 
@@ -128,18 +154,21 @@ impl View {
     #[must_use]
     pub fn of(buffer: &cosmic_text::Buffer) -> Self {
         let line_height = buffer.metrics().line_height.max(1.0);
-        let (mut shaped, mut rows) = (0usize, 0usize);
-        for line in &buffer.lines {
+        let scroll = buffer.scroll();
+        let first = scroll.line.min(buffer.lines.len());
+        let (mut shaped, mut rows) = ([0usize; 2], [0usize; 2]);
+        for (index, line) in buffer.lines.iter().enumerate() {
             if let Some(layout) = line.layout_opt() {
-                shaped += 1;
-                rows += layout.len().max(1);
+                let part = usize::from(index >= first);
+                shaped[part] += 1;
+                rows[part] += layout.len().max(1);
             }
         }
+        let [shaped_above, shaped_below] = shaped;
+        let [rows_above, rows_below] = rows;
+        let (shaped, rows) = (shaped_above + shaped_below, rows_above + rows_below);
         let guess = if shaped == 0 { 1.0 } else { rows as f32 / shaped as f32 };
-        let height =
-            |line: &cosmic_text::BufferLine| line.layout_opt().map_or(guess, |layout| layout.len().max(1) as f32);
-        let scroll = buffer.scroll();
-        let above: f32 = buffer.lines[..scroll.line.min(buffer.lines.len())].iter().map(height).sum();
+        let above = rows_above as f32 + (first - shaped_above) as f32 * guess;
         Self {
             top: (above + scroll.vertical / line_height).max(0.0),
             visible: buffer.size().1.unwrap_or(0.0).max(0.0) / line_height,
@@ -195,6 +224,8 @@ fn strip(bounds: Rectangle) -> Rectangle {
 #[derive(Debug, Default)]
 struct Bar {
     view: Cell<Option<View>>,
+    counted: Cell<Option<(Shape, View)>>,
+    rest: Rest,
     grab: Option<f32>,
     hovered: bool,
 }
@@ -240,6 +271,8 @@ impl<H: core_text::Highlighter, M> Widget<M, Theme, Inner> for ScrolledEditor<'_
         &self, tree: &Tree, renderer: &mut Inner, theme: &Theme, style: &renderer::Style, layout: Layout<'_>,
         cursor: mouse::Cursor, viewport: &Rectangle,
     ) {
+        let bar = tree.state.downcast_ref::<Bar>();
+        COUNTED.set(bar.counted.get());
         DRAWN.set(None);
         Widget::<M, Theme, EditorRenderer>::draw(
             &self.editor,
@@ -251,8 +284,9 @@ impl<H: core_text::Highlighter, M> Widget<M, Theme, Inner> for ScrolledEditor<'_
             cursor,
             viewport,
         );
-        let Some(view) = DRAWN.take() else { return };
-        let bar = tree.state.downcast_ref::<Bar>();
+        let counted = DRAWN.take();
+        bar.counted.set(counted);
+        let Some((_, view)) = counted else { return };
         bar.view.set(Some(view));
         if !view.overflows() {
             return;
@@ -285,6 +319,7 @@ impl<H: core_text::Highlighter, M> Widget<M, Theme, Inner> for ScrolledEditor<'_
     }
 
     fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Inner, operation: &mut dyn Operation) {
+        tree.state.downcast_mut::<Bar>().rest.wake();
         Widget::<M, Theme, EditorRenderer>::operate(
             &mut self.editor,
             &mut tree.children[0],
@@ -337,10 +372,12 @@ impl<H: core_text::Highlighter, M> Widget<M, Theme, Inner> for ScrolledEditor<'_
                 shell.request_redraw();
             }
         }
+        let still = tree.state.downcast_mut::<Bar>().rest.still(event);
+        let before = shell.redraw_request();
         Widget::<M, Theme, EditorRenderer>::update(
             &mut self.editor,
             &mut tree.children[0],
-            event,
+            still.as_ref().unwrap_or(event),
             inner(layout),
             cursor,
             gauge(renderer),
@@ -348,6 +385,9 @@ impl<H: core_text::Highlighter, M> Widget<M, Theme, Inner> for ScrolledEditor<'_
             shell,
             viewport,
         );
+        if still.is_some() {
+            Shell::replace_redraw_request(shell, before);
+        }
     }
 
     fn mouse_interaction(
@@ -489,6 +529,17 @@ mod tests {
         assert!((view.top - 10.0).abs() < 0.01, "{view:?}");
         assert!((view.visible - 20.0).abs() < 0.01, "{view:?}");
         assert!((view.total - 100.0).abs() < 0.01, "{view:?}");
+    }
+
+    #[test]
+    fn a_scrolled_view_counts_the_rows_above_like_the_rows_below() {
+        let long = "word ".repeat(60);
+        let text = (0..40).map(|_| long.as_str()).collect::<Vec<_>>().join("\n");
+        let mut wrapped = buffer(&text, 100.0, 1000.0, 0);
+        let rows = View::of(&wrapped).total / 40.0;
+        wrapped.set_scroll(cosmic_text::Scroll::new(10, 0.0, 0.0));
+        let view = View::of(&wrapped);
+        assert!((view.top - 10.0 * rows).abs() < 0.01 && (view.total - 40.0 * rows).abs() < 0.01, "{view:?}");
     }
 
     #[test]

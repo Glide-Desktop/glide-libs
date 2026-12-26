@@ -1,12 +1,19 @@
 use std::fmt::Display;
+use std::time::{Duration, Instant};
 
 use glide_iced::Paint;
 use glide_iced::style::{self, R2, SP1, SP2, SP3};
 use glide_iced::widgets;
 use glide_theme::{TextStyle, component};
+use iced::advanced::layout::Layout;
+use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::{Clipboard, Shell, input_method};
 use iced::widget::text_editor;
 use iced::widget::{Space, button as control, container, row, text_input};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Fill, Length, Padding, Rectangle, Renderer, Theme, keyboard,
+    mouse, touch, window,
+};
 
 use super::buttons::{Tone, button_style};
 use super::{Icon, icon, text};
@@ -30,12 +37,100 @@ pub fn input_style(paint: &Paint, status: text_input::Status) -> text_input::Sty
     style
 }
 
-fn styled<'a, M: Clone + 'a>(paint: &Paint, input: text_input::TextInput<'a, M>) -> text_input::TextInput<'a, M> {
+const BLINKING: Duration = Duration::from_secs(10);
+
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Rest {
+    created: Instant,
+    active: Instant,
+}
+
+impl Default for Rest {
+    fn default() -> Self {
+        let now = Instant::now();
+        Self { created: now, active: now }
+    }
+}
+
+impl Rest {
+    pub(super) fn wake(&mut self) {
+        self.active = Instant::now();
+    }
+
+    pub(super) fn still(&mut self, event: &Event) -> Option<Event> {
+        match event {
+            Event::Keyboard(keyboard::Event::KeyPressed { .. })
+            | Event::InputMethod(input_method::Event::Commit(_))
+            | Event::Mouse(mouse::Event::ButtonPressed(_))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+            | Event::Window(window::Event::Focused) => self.wake(),
+            Event::InputMethod(input_method::Event::Preedit(typed, _)) if !typed.is_empty() => self.wake(),
+            Event::Window(window::Event::RedrawRequested(now))
+                if now.saturating_duration_since(self.active) >= BLINKING =>
+            {
+                return Some(Event::Window(window::Event::RedrawRequested(self.created)));
+            }
+            _ => {}
+        }
+        None
+    }
+}
+
+struct Resting<'a, M> {
+    content: Element<'a, M>,
+}
+
+#[must_use]
+pub fn resting_caret<'a, M: 'a>(input: impl Into<Element<'a, M>>) -> Element<'a, M> {
+    Element::new(Resting { content: input.into() })
+}
+
+impl<M> Widget<M, Theme, Renderer> for Resting<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Rest>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Rest::default())
+    }
+
+    forward!(content: children, diff, size, size_hint, layout, draw, mouse_interaction, overlay<M>);
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        tree.state.downcast_mut::<Rest>().wake();
+        self.content.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
+        clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle,
+    ) {
+        let still = tree.state.downcast_mut::<Rest>().still(event);
+        let before = shell.redraw_request();
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            still.as_ref().unwrap_or(event),
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if still.is_some() {
+            Shell::replace_redraw_request(shell, before);
+        }
+    }
+}
+
+fn styled<'a, M: Clone + 'a>(paint: &Paint, input: text_input::TextInput<'a, M>) -> Element<'a, M> {
     let paint = *paint;
-    input
-        .size(TextStyle::BODY.size_px)
-        .padding(Padding::from([SP1, 0.0]))
-        .style(move |_, status| input_style(&paint, status))
+    resting_caret(
+        input
+            .size(TextStyle::BODY.size_px)
+            .padding(Padding::from([SP1, 0.0]))
+            .style(move |_, status| input_style(&paint, status)),
+    )
 }
 
 fn well<'a, M: 'a>(paint: &Paint, content: impl Into<Element<'a, M>>, validity: Validity) -> Element<'a, M> {
@@ -91,7 +186,7 @@ pub fn inline_field<'a, M: Clone + 'a>(
         .size(style.size_px)
         .padding(Padding::from([1.0, SP1]))
         .style(move |_, status| input_style(&tokens, status));
-    widgets::field(input, paint)
+    widgets::field(resting_caret(input), paint)
 }
 
 #[must_use]
@@ -251,4 +346,58 @@ pub fn stepper<'a, T: Copy + PartialOrd + Display + 'a, M: Clone + 'a>(
         ..style::rounded(paint.fill_1(), R2)
     })
     .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::advanced::layout::Limits;
+    use iced::advanced::widget::operation;
+    use iced::window::RedrawRequest;
+
+    #[test]
+    fn a_caret_blinks_after_input_and_rests_ten_seconds_later() {
+        let mut element: Element<'_, String> =
+            resting_caret(text_input("", "text").id("name").on_input(std::convert::identity));
+        let mut tree = Tree::new(&element);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let bounds = Rectangle::with_size(iced::Size::new(200.0, 40.0));
+        let node = element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(iced::Size::ZERO, bounds.size()));
+        let mut focus = operation::focusable::focus::<()>("name".into());
+        element.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &renderer,
+            &mut operation::black_box(&mut focus),
+        );
+        let mut send = |event: Event, before: Option<Instant>| {
+            let mut messages = Vec::new();
+            let mut shell = Shell::new(&mut messages);
+            if let Some(before) = before {
+                shell.request_redraw_at(before);
+            }
+            element.as_widget_mut().update(
+                &mut tree,
+                &event,
+                Layout::new(&node),
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &bounds,
+            );
+            shell.redraw_request()
+        };
+        let redraw = |at: Instant| Event::Window(window::Event::RedrawRequested(at));
+        let now = Instant::now();
+        assert!(matches!(send(redraw(now), None), RedrawRequest::At(_)), "the caret blinks right after the focus");
+        let later = now + BLINKING + Duration::from_secs(1);
+        assert_eq!(send(redraw(later), None), RedrawRequest::Wait, "and asks for nothing once it rests");
+        let spinner = later + Duration::from_millis(33);
+        assert_eq!(send(redraw(later), Some(spinner)), RedrawRequest::At(spinner), "other timed redraws are kept");
+        send(Event::Window(window::Event::Unfocused), None);
+        assert_eq!(send(redraw(now), None), RedrawRequest::Wait, "no blinking in an unfocused window");
+        send(Event::Window(window::Event::Focused), None);
+        assert!(matches!(send(redraw(Instant::now()), None), RedrawRequest::At(_)));
+    }
 }

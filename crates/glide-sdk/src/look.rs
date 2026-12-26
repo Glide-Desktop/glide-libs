@@ -208,21 +208,55 @@ fn system_reduced() -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii() == b"false")
 }
 
+const ANIMATIONS: &str = "/org/gnome/desktop/interface/enable-animations";
+
+fn touches_animations(prefix: &str, changes: &[String]) -> bool {
+    changes.iter().any(|change| {
+        let path = format!("{prefix}{change}");
+        path == ANIMATIONS || (path.ends_with('/') && ANIMATIONS.starts_with(&path))
+    })
+}
+
+fn stored_settings() -> zbus::Result<glide_bus::MessageIterator> {
+    let rule = zbus::MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .interface("ca.desrt.dconf.Writer")
+        .member("Notify")
+        .build()?;
+    glide_bus::MessageIterator::for_match_rule(rule, &glide_bus::Connection::session()?, None)
+}
+
 #[must_use]
 pub fn motion_changes() -> UnboundedReceiver<bool> {
     let (sender, receiver) = unbounded();
     let spawned = std::thread::Builder::new().name("glide-sdk-motion".into()).spawn(move || {
         let mut previous = None;
-        while !sender.is_closed() {
+        let mut report = || {
             let reduced = system_reduced();
-            if previous != Some(reduced) {
+            if previous.replace(reduced) != Some(reduced) {
                 SYSTEM_REDUCED.store(reduced, Ordering::Relaxed);
-                if sender.unbounded_send(reduced).is_err() {
-                    break;
-                }
-                previous = Some(reduced);
+                let _ = sender.unbounded_send(reduced);
             }
-            std::thread::sleep(Duration::from_secs(10));
+        };
+        report();
+        std::thread::sleep(Duration::from_secs(10));
+        if sender.is_closed() {
+            return;
+        }
+        let changes = match stored_settings() {
+            Ok(changes) => changes,
+            Err(err) => return tracing::debug!("cannot follow reduced motion: {err}"),
+        };
+        report();
+        for message in changes {
+            let Ok(message) = message else { return };
+            if sender.is_closed() {
+                return;
+            }
+            let body = message.body().deserialize::<(String, Vec<String>, String)>();
+            if body.is_ok_and(|(prefix, changes, _)| touches_animations(&prefix, &changes)) {
+                report();
+            }
         }
     });
     if let Err(err) = spawned {
@@ -243,6 +277,18 @@ mod tests {
     fn one_unreadable_section_keeps_the_others() {
         let look = parse("[topbar]\naccent = \"teal\"\n[dock]\nicon-theme = 3\n", false);
         assert_eq!((look.accent, look.icon_theme), (Accent::Teal, None));
+    }
+
+    #[test]
+    fn only_a_change_that_covers_the_animation_key_is_read_again() {
+        let touches = |prefix: &str, changes: &[&str]| {
+            touches_animations(prefix, &changes.iter().map(ToString::to_string).collect::<Vec<_>>())
+        };
+        assert!(touches(ANIMATIONS, &[""]));
+        assert!(touches("/org/gnome/desktop/interface/", &["cursor-size", "enable-animations"]));
+        assert!(touches("/org/gnome/desktop/", &[""]), "a reset of a whole directory");
+        assert!(!touches("/org/gnome/desktop/interface/", &["cursor-size"]));
+        assert!(!touches("/org/gnome/desktop/interface/enable-animations-x", &[""]));
     }
 
     #[test]

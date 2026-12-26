@@ -7,7 +7,8 @@ use glide_theme::elevation::Level;
 use glide_theme::{TextStyle, component};
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
-use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::widget::operation::Scrollable;
+use iced::advanced::widget::{Id, Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::keyboard::{self, Key, key::Named};
 use iced::widget::{Column, Space, container, row};
@@ -17,6 +18,7 @@ use iced::{
 };
 
 use super::focus::{Ring, plain};
+use super::pointer::scroll_into;
 use super::{Icon, Wrapping, icon, text};
 use crate::anim::{Motion, Speed};
 
@@ -260,6 +262,7 @@ struct Shown {
     open: bool,
     reveal: Motion,
     highlight: Option<usize>,
+    follow: bool,
     tree: Tree,
     ring: Ring,
 }
@@ -272,6 +275,7 @@ pub struct Popup<'a, M> {
     paint: Paint,
     width: Option<f32>,
     rows: usize,
+    selected: Option<usize>,
     on_pick: Option<Box<dyn Fn(usize) -> M + 'a>>,
     enabled: bool,
     content: Option<Cache<'a, M>>,
@@ -288,6 +292,7 @@ impl<'a, M: 'a> Popup<'a, M> {
             paint: *paint,
             width: None,
             rows: 0,
+            selected: None,
             on_pick: None,
             enabled: true,
             content: None,
@@ -308,9 +313,43 @@ impl<'a, M: 'a> Popup<'a, M> {
     }
 
     #[must_use]
+    pub fn selected(mut self, row: Option<usize>) -> Self {
+        self.selected = row;
+        self
+    }
+
+    #[must_use]
     pub fn enabled(mut self, enabled: bool) -> Self {
         self.enabled = enabled;
         self
+    }
+}
+
+const HIGHLIGHTED: Id = Id::new("glide-popup-highlighted-row");
+
+#[derive(Default)]
+struct Bring {
+    row: Option<Rectangle>,
+}
+
+impl Operation for Bring {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        operate(self);
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        if id == Some(&HIGHLIGHTED) {
+            self.row = Some(bounds);
+        }
+    }
+
+    fn scrollable(
+        &mut self, _: Option<&Id>, bounds: Rectangle, _: Rectangle, translation: Vector, state: &mut dyn Scrollable,
+    ) {
+        if let Some(row) = self.row {
+            let top = row.y - bounds.y;
+            scroll_into(state, bounds, translation, top, top + row.height);
+        }
     }
 }
 
@@ -330,6 +369,7 @@ impl<M> Widget<M, Theme, Renderer> for Popup<'_, M> {
             open: false,
             reveal: Motion::at(0.0),
             highlight: None,
+            follow: false,
             tree: Tree::new((self.build)(&self.paint, None)),
             ring: Ring::default(),
         })
@@ -358,7 +398,8 @@ impl<M> Widget<M, Theme, Renderer> for Popup<'_, M> {
             && let Some(Named::Enter | Named::Space | Named::ArrowDown) = plain(event)
         {
             state.open = true;
-            state.highlight = (self.rows > 0).then_some(0);
+            state.highlight = (self.rows > 0).then(|| self.selected.filter(|row| *row < self.rows).unwrap_or(0));
+            state.follow = true;
             shell.capture_event();
             shell.request_redraw();
             return;
@@ -408,7 +449,9 @@ impl<M> Widget<M, Theme, Renderer> for Popup<'_, M> {
                     }
                     _ => return,
                 }
+                state.follow = true;
                 shell.capture_event();
+                shell.request_redraw();
             }
             _ => {}
         }
@@ -464,6 +507,7 @@ impl<M> Widget<M, Theme, Renderer> for Popup<'_, M> {
             },
             open: &mut state.open,
             highlight: &mut state.highlight,
+            follow: &mut state.follow,
         })))
     }
 }
@@ -472,6 +516,7 @@ struct MenuOverlay<'b, M> {
     floating: Floating<'b, M>,
     open: &'b mut bool,
     highlight: &'b mut Option<usize>,
+    follow: &'b mut bool,
 }
 
 impl<M> overlay::Overlay<M, Theme, Renderer> for MenuOverlay<'_, M> {
@@ -495,6 +540,12 @@ impl<M> overlay::Overlay<M, Theme, Renderer> for MenuOverlay<'_, M> {
         }
         let layout = content(layout);
         let bounds = layout.bounds();
+        if std::mem::take(self.follow) {
+            let mut bring = Bring::default();
+            for _ in 0..2 {
+                self.floating.element.operate(self.floating.tree, layout, renderer, &mut bring);
+            }
+        }
         if let Event::Mouse(mouse::Event::ButtonPressed(_)) = event
             && !cursor.is_over(bounds)
             && !cursor.is_over(self.floating.anchor)
@@ -624,6 +675,7 @@ fn menu_row_content<'a, M: Clone + 'a>(
     paint: &Paint, content: iced::widget::Container<'a, M>, highlighted: bool, message: M,
 ) -> Element<'a, M> {
     let paint = *paint;
+    let content = if highlighted { content.id(HIGHLIGHTED) } else { content };
     let row = widgets::container(content, move |hover, press| {
         let lit = if highlighted { 1.0 } else { hover.max(press) };
         container::Style {
@@ -699,6 +751,7 @@ fn dropdown_popup<'a, T: ToString + PartialEq + Clone + 'a, M: Clone + 'a>(
     width: Option<f32>,
 ) -> Element<'a, M> {
     let count = options.len();
+    let chosen = options.iter().position(|option| selected.as_ref() == Some(option));
     let options = std::rc::Rc::new(options);
     let on_select = std::rc::Rc::new(on_select);
     let (pick_options, pick) = (std::rc::Rc::clone(&options), std::rc::Rc::clone(&on_select));
@@ -719,7 +772,8 @@ fn dropdown_popup<'a, T: ToString + PartialEq + Clone + 'a, M: Clone + 'a>(
             .collect();
         menu_card(paint, rows)
     })
-    .keyboard(count, move |index| pick(pick_options[index].clone()));
+    .keyboard(count, move |index| pick(pick_options[index].clone()))
+    .selected(chosen);
     match width {
         Some(width) => popup.width(width).into(),
         None => popup.into(),
@@ -762,6 +816,7 @@ pub fn dropdown_decorated<'a, T: ToString + PartialEq + Clone + 'a, M: Clone + '
     let anchor = opener(&paint, lead, label, style, paint.fg_1(), Length::Fill);
     let count = options.len();
     let rows = count + usize::from(footer.is_some());
+    let chosen = options.iter().position(|option| selected.as_ref() == Some(option));
     let options = std::rc::Rc::new(options);
     let on_select = std::rc::Rc::new(on_select);
     let footer = std::rc::Rc::new(footer);
@@ -795,6 +850,7 @@ pub fn dropdown_decorated<'a, T: ToString + PartialEq + Clone + 'a, M: Clone + '
         menu_card(paint, rows)
     })
     .keyboard(rows, move |index| picked(&pick_options, pick_footer.as_ref().as_ref(), index, &*pick))
+    .selected(chosen)
     .into()
 }
 
@@ -884,6 +940,94 @@ mod tests {
         let (at, side) = place(low, Size::new(200.0, 300.0), bounds, GAP, false);
         assert_eq!(side, Side::Above);
         assert!(at.y + 300.0 <= 520.0);
+    }
+
+    #[test]
+    fn the_keyboard_opens_a_long_dropdown_at_the_selection() {
+        let paint = Paint::new(glide_theme::Appearance::Dark, glide_theme::Accent::Blue);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let window = Rectangle::with_size(Size::new(300.0, 240.0));
+        let mut element = dropdown(&paint, (0..60).collect(), Some(40), "", std::convert::identity);
+        let mut tree = Tree::new(&element);
+        let node =
+            element.as_widget_mut().layout(&mut tree, &renderer, &layout::Limits::new(Size::ZERO, window.size()));
+        let layout = Layout::new(&node);
+        tree.state.downcast_mut::<Shown>().ring.focused = true;
+        let mut press = |named: Named| {
+            let key = Key::Named(named);
+            let event = Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+            let (mut messages, mut clipboard) = (Vec::new(), iced::advanced::clipboard::Null);
+            let mut shell = Shell::new(&mut messages);
+            let away = mouse::Cursor::Unavailable;
+            let (content, element) = (&mut tree, element.as_widget_mut());
+            element.update(content, &event, layout, away, &renderer, &mut clipboard, &mut shell, &window);
+            let redraw = Event::Window(window::Event::RedrawRequested(Instant::now()));
+            {
+                let mut menu =
+                    element.overlay(content, layout, &renderer, &window, Vector::ZERO).expect("an open menu");
+                let menu = menu.as_overlay_mut();
+                let node = menu.layout(&renderer, window.size());
+                menu.update(&redraw, Layout::new(&node), away, &renderer, &mut clipboard, &mut shell);
+            }
+            let shown = tree.state.downcast_ref::<Shown>();
+            assert!(!shown.follow, "the menu scrolled to the row");
+            shown.highlight.expect("a highlighted row")
+        };
+        assert_eq!(press(Named::ArrowDown), 40);
+        assert_eq!(press(Named::ArrowDown), 41);
+        assert_eq!(press(Named::ArrowUp), 40);
+    }
+
+    #[test]
+    fn a_scrolled_menu_brings_the_highlighted_row_into_view() {
+        let paint = Paint::new(glide_theme::Appearance::Dark, glide_theme::Accent::Blue);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let card = |at: usize| {
+            let rows = (0..60).map(|row| option_row(&paint, row.to_string(), false, row == at, ())).collect();
+            menu_card(&paint, rows)
+        };
+        let mut tree = Tree::new(card(0));
+        let mut shown = |at: usize| {
+            #[derive(Default)]
+            struct Seen(f32, f32, f32);
+            impl Operation for Seen {
+                fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                    operate(self);
+                }
+                fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+                    if id == Some(&HIGHLIGHTED) {
+                        self.0 = bounds.y;
+                    }
+                }
+                fn scrollable(
+                    &mut self, _: Option<&Id>, bounds: Rectangle, _: Rectangle, translation: Vector,
+                    _: &mut dyn Scrollable,
+                ) {
+                    (self.1, self.2) = (bounds.y + translation.y, bounds.height);
+                }
+            }
+            let mut element = card(at);
+            tree.diff(&element);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(240.0, 200.0));
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let mut bring = Bring::default();
+            for _ in 0..2 {
+                element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut bring);
+            }
+            let mut seen = Seen::default();
+            element.as_widget_mut().operate(&mut tree, Layout::new(&node), &renderer, &mut seen);
+            let Seen(row, top, height) = seen;
+            row >= top - 0.01 && row + component::MENU_ITEM <= top + height + 0.01
+        };
+        assert!([0, 10, 59, 30, 0].into_iter().all(&mut shown));
     }
 
     #[test]

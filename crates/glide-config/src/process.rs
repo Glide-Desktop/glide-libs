@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Output, Stdio};
 use std::thread::JoinHandle;
@@ -26,6 +26,23 @@ fn kill_group(leader: u32) {
     unsafe { libc::killpg(group, libc::SIGKILL) };
 }
 
+fn pidfd(process: u32) -> Option<OwnedFd> {
+    // SAFETY: pidfd_open takes plain integers and only returns a new descriptor.
+    let descriptor = unsafe { libc::syscall(libc::SYS_pidfd_open, process, 0) };
+    let descriptor = i32::try_from(descriptor).ok().filter(|descriptor| *descriptor >= 0)?;
+    // SAFETY: the kernel just handed out this descriptor and nothing else owns it.
+    Some(unsafe { OwnedFd::from_raw_fd(descriptor) })
+}
+
+fn wait_for(descriptor: &impl AsRawFd, events: libc::c_short, deadline: Instant) {
+    let left = deadline.saturating_duration_since(Instant::now()).as_millis() + 1;
+    let mut entry = libc::pollfd { fd: descriptor.as_raw_fd(), events, revents: 0 };
+    // SAFETY: poll reads and writes the one live entry it is given.
+    if unsafe { libc::poll(&raw mut entry, 1, i32::try_from(left).unwrap_or(i32::MAX)) } < 0 {
+        std::thread::sleep(POLL_STEP);
+    }
+}
+
 pub fn run(command: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Result<Output, Failure> {
     let mut child = command
         .process_group(0)
@@ -49,7 +66,9 @@ pub fn run(command: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Re
                     match stdin.write(input) {
                         Ok(0) => break,
                         Ok(count) => input = &input[count..],
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL_STEP),
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            wait_for(&stdin, libc::POLLOUT, deadline);
+                        }
                         Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
@@ -57,10 +76,14 @@ pub fn run(command: &mut Command, input: Option<&[u8]>, timeout: Duration) -> Re
                 Ok(true)
             })
         });
+        let exit = pidfd(leader);
         let status = loop {
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
-                Ok(None) if Instant::now() < deadline => std::thread::sleep(POLL_STEP),
+                Ok(None) if Instant::now() < deadline => match &exit {
+                    Some(exit) => wait_for(exit, libc::POLLIN, deadline),
+                    None => std::thread::sleep(POLL_STEP),
+                },
                 _ => {
                     kill_group(leader);
                     let _ = child.kill();
@@ -112,7 +135,9 @@ fn drain(
                 match pipe.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(count) => bytes.extend_from_slice(&buffer[..count]),
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL_STEP),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        wait_for(&pipe, libc::POLLIN, deadline);
+                    }
                     Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
                     Err(err) => return Err(Failure::Spawn(err)),
                 }
@@ -138,6 +163,15 @@ mod tests {
             run(&mut Command::new("/nonexistent/glide"), None, Duration::from_secs(1)),
             Err(Failure::Spawn(_))
         ));
+    }
+
+    #[test]
+    fn short_programs_are_not_held_up_by_a_polling_step() {
+        let started = Instant::now();
+        for _ in 0..20 {
+            run(&mut Command::new("true"), None, Duration::from_secs(5)).expect("true runs");
+        }
+        assert!(started.elapsed() < POLL_STEP * 20, "twenty programs took {:?}", started.elapsed());
     }
 
     #[test]

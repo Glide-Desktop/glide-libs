@@ -1272,7 +1272,7 @@ dependencies = [
 
 [[package]]
 name = "glide-sdk"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "glide-app",
  "glide-bus",

@@ -6,11 +6,12 @@ use glide_iced::widgets;
 use glide_theme::TextStyle;
 use glide_theme::elevation::Level;
 use glide_theme::shape::{R_ROUND, R1};
-use iced::widget::{Column, Row, Space, button as control, column, container, mouse_area, row, stack};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, mouse};
+use iced::widget::{Column, Row, Space, button as control, column, container, row, stack};
+use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding};
 
 use super::buttons::{Tone, link, sized_button};
 use super::cards::grid;
+use super::controls::clickable;
 use super::feedback::{Severity, dot};
 use super::layout::{action_card, card, card_style};
 use super::{Icon, Wrapping, icon, separator, text};
@@ -475,7 +476,7 @@ pub fn choice_tiles<'a, M: Clone + 'a, T: Copy + PartialEq + 'a>(
                     ..container::Style::default()
                 }
             });
-            mouse_area(face).on_release(on_select(value)).interaction(mouse::Interaction::Pointer).into()
+            clickable(face, Some(on_select(value)))
         })
         .collect();
     let count = tiles.len();

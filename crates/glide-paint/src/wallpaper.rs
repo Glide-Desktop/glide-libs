@@ -1,4 +1,6 @@
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use tiny_skia::{FilterQuality, Paint, Pattern, Pixmap, PixmapMut, Rect, SpreadMode, Transform};
 
@@ -167,33 +169,101 @@ pub(crate) fn orient(source: Pixmap, orientation: u8) -> Pixmap {
     out
 }
 
-static WALLPAPER_SOURCE: RwLock<Option<Arc<Pixmap>>> = RwLock::new(None);
+#[derive(Clone)]
+enum Origin {
+    Embedded,
+    File(PathBuf),
+    Bytes,
+}
+
+impl Origin {
+    fn decode(&self) -> Option<Pixmap> {
+        match self {
+            Self::Embedded => decode_wallpaper(embedded_wallpaper_bytes()),
+            Self::File(path) => decode_wallpaper(&std::fs::read(path).ok()?),
+            Self::Bytes => None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Source {
+    picture: Arc<Pixmap>,
+    origin: Origin,
+    scale: f32,
+    wanted: f32,
+    shrinking: bool,
+}
+
+impl Source {
+    fn new(picture: Pixmap, origin: Origin) -> Self {
+        Self { picture: Arc::new(picture), origin, scale: 1.0, wanted: 0.0, shrinking: false }
+    }
+
+    fn wants(&self, out_w: i32, out_h: i32, fit: WallpaperFit) -> f32 {
+        let (width, height) = (self.picture.width() as f32, self.picture.height() as f32);
+        let (scale, _, _) = fit_transform(fit, width, height, out_w as f32, out_h as f32);
+        match fit {
+            _ if out_w <= 0 || out_h <= 0 => 0.0,
+            WallpaperFit::Cover | WallpaperFit::Contain => (scale * self.scale).min(1.0),
+            WallpaperFit::Center | WallpaperFit::Tile => 1.0,
+        }
+    }
+
+    fn shrunk(&self) -> Option<Self> {
+        if self.scale < 1.0 || self.wanted > WORTH_SHRINKING || matches!(self.origin, Origin::Bytes) {
+            return None;
+        }
+        let picture = shrink(&self.picture, self.wanted)?;
+        Some(Self { picture: Arc::new(picture), scale: self.wanted, shrinking: false, ..self.clone() })
+    }
+}
+
+const WORTH_SHRINKING: f32 = 0.75;
+const SHRINK_AFTER: Duration = Duration::from_secs(10);
+
+fn shrink(picture: &Pixmap, scale: f32) -> Option<Pixmap> {
+    let side = |length: u32| ((length as f32 * scale).ceil() as u32).max(1);
+    let mut small = Pixmap::new(side(picture.width()), side(picture.height()))?;
+    let (width, height) = (small.width() as f32, small.height() as f32);
+    let transform = Transform::from_scale(width / picture.width() as f32, height / picture.height() as f32);
+    let shader = Pattern::new(picture.as_ref(), SpreadMode::Pad, FilterQuality::Bilinear, 1.0, transform);
+    let paint = Paint { shader, ..Paint::default() };
+    small.fill_rect(Rect::from_xywh(0.0, 0.0, width, height)?, &paint, Transform::identity(), None);
+    Some(small)
+}
+
+static WALLPAPER_SOURCE: RwLock<Option<Source>> = RwLock::new(None);
 static WALLPAPER_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static WALLPAPER_REQUESTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub fn init_wallpaper(override_bytes: Option<&[u8]>) {
-    install(WALLPAPER_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1, override_bytes);
+    let request = WALLPAPER_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    install(request, override_bytes, Origin::Bytes);
 }
 
-fn install(request: u64, override_bytes: Option<&[u8]>) {
-    let decoded = override_bytes.and_then(decode_wallpaper).or_else(|| decode_wallpaper(embedded_wallpaper_bytes()));
+fn install(request: u64, override_bytes: Option<&[u8]>, origin: Origin) {
+    let decoded = override_bytes
+        .and_then(decode_wallpaper)
+        .map(|picture| Source::new(picture, origin))
+        .or_else(|| Origin::Embedded.decode().map(|picture| Source::new(picture, Origin::Embedded)));
     let mut slot = WALLPAPER_SOURCE.write().expect(crate::NEVER_POISONED);
     if WALLPAPER_REQUESTS.load(std::sync::atomic::Ordering::Relaxed) == request {
-        *slot = decoded.map(Arc::new);
+        *slot = decoded;
         WALLPAPER_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
-pub fn load_wallpaper(path: Option<std::path::PathBuf>, done: impl FnOnce(Option<std::io::Error>) + Send + 'static) {
+pub fn load_wallpaper(path: Option<PathBuf>, done: impl FnOnce(Option<std::io::Error>) + Send + 'static) {
     let request = WALLPAPER_REQUESTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     let load = move || {
-        let read = path.map(std::fs::read).transpose();
+        let read = path.as_ref().map(std::fs::read).transpose();
         let (bytes, error) = match read {
             Ok(bytes) => (bytes, None),
             Err(error) => (None, Some(error)),
         };
-        install(request, bytes.as_deref());
+        install(request, bytes.as_deref(), path.map_or(Origin::Embedded, Origin::File));
         done(error);
     };
     let first = WALLPAPER_SOURCE.read().expect(crate::NEVER_POISONED).is_none();
@@ -254,9 +324,42 @@ pub fn saturate_in_place(buf: &mut [u8], factor: f32) {
 }
 
 pub fn draw_wallpaper_into(buf: &mut [u8], out_w: i32, out_h: i32, fit: WallpaperFit) {
+    if let Some(picture) = picture_for(out_w, out_h, fit) {
+        compose_wallpaper(buf, out_w, out_h, &picture, fit);
+    }
+}
+
+fn picture_for(out_w: i32, out_h: i32, fit: WallpaperFit) -> Option<Arc<Pixmap>> {
+    let mut slot = WALLPAPER_SOURCE.write().expect(crate::NEVER_POISONED);
+    let Some(source) = slot.as_mut() else {
+        drop(slot);
+        return Origin::Embedded.decode().map(Arc::new);
+    };
+    let wants = source.wants(out_w, out_h, fit);
+    source.wanted = source.wanted.max(wants);
+    if wants > source.scale * 1.001
+        && let Some(original) = source.origin.decode()
+    {
+        *source = Source { wanted: source.wanted, ..Source::new(original, source.origin.clone()) };
+    }
+    if !source.shrinking && source.scale >= 1.0 && !matches!(source.origin, Origin::Bytes) {
+        let generation = wallpaper_generation();
+        let shrink = move || {
+            std::thread::sleep(SHRINK_AFTER);
+            shrink_source(generation);
+        };
+        source.shrinking = std::thread::Builder::new().name("glide-wallpaper".into()).spawn(shrink).is_ok();
+    }
+    Some(Arc::clone(&source.picture))
+}
+
+fn shrink_source(generation: u64) {
+    let current = || wallpaper_generation() == generation;
     let source = WALLPAPER_SOURCE.read().expect(crate::NEVER_POISONED).clone();
-    if let Some(source) = source.or_else(|| decode_wallpaper(embedded_wallpaper_bytes()).map(Arc::new)) {
-        compose_wallpaper(buf, out_w, out_h, &source, fit);
+    let Some(small) = source.filter(|_| current()).and_then(|source| source.shrunk()) else { return };
+    let mut slot = WALLPAPER_SOURCE.write().expect(crate::NEVER_POISONED);
+    if let Some(source) = slot.as_mut().filter(|source| current() && source.wanted <= small.scale) {
+        *source = small;
     }
 }
 
@@ -372,6 +475,40 @@ mod tests {
             assert_eq!((pixmap.width(), pixmap.height()), (2, 2));
             assert_eq!(pixmap.pixels()[0].red(), 255);
         }
+    }
+
+    #[test]
+    fn a_shrunk_wallpaper_draws_the_same_picture_and_asks_for_the_original_only_when_it_must() {
+        let mut picture = Pixmap::new(640, 640).expect("a picture");
+        for (index, pixel) in picture.pixels_mut().iter_mut().enumerate() {
+            let (x, y) = (index % 640, index / 640);
+            *pixel = tiny_skia::PremultipliedColorU8::from_rgba((x * 255 / 639) as u8, (y * 255 / 639) as u8, 90, 255)
+                .expect("an opaque colour");
+        }
+        let drawn = |source: &Source, w: i32, h: i32, fit| {
+            let mut buf = vec![0u8; (w * h * 4) as usize];
+            compose_wallpaper(&mut buf, w, h, &source.picture, fit);
+            buf
+        };
+        let mut source = Source::new(picture, Origin::Embedded);
+        assert!((source.wants(300, 170, WallpaperFit::Cover) - 300.0 / 640.0).abs() < 1e-6);
+        source.wanted = source.wants(300, 170, WallpaperFit::Cover);
+        let small = source.shrunk().expect("less than half of the picture is ever shown");
+        assert_eq!((small.picture.width(), small.picture.height()), (300, 300));
+        for (w, h, fit) in
+            [(300, 170, WallpaperFit::Cover), (150, 90, WallpaperFit::Cover), (280, 280, WallpaperFit::Contain)]
+        {
+            assert!(small.wants(w, h, fit) <= small.scale * 1.001, "{w}x{h} is drawn from the small copy");
+            let (before, after) = (drawn(&source, w, h, fit), drawn(&small, w, h, fit));
+            assert!(before.iter().zip(&after).all(|(a, b)| a.abs_diff(*b) <= 3), "{w}x{h} {fit:?}");
+        }
+        assert!(small.wants(600, 300, WallpaperFit::Cover) > small.scale * 1.001, "a larger output needs more");
+        assert!(small.wants(100, 100, WallpaperFit::Tile) >= 1.0 && small.wants(0, 0, WallpaperFit::Tile) == 0.0);
+
+        source.wanted = 0.9;
+        assert!(source.shrunk().is_none(), "too little to gain");
+        let given = Source { wanted: 0.2, origin: Origin::Bytes, ..source };
+        assert!(given.shrunk().is_none(), "a picture that cannot be read again is kept whole");
     }
 
     fn spread(px: &[u8]) -> i32 {

@@ -1,3 +1,5 @@
+use std::sync::{Mutex, PoisonError};
+
 use glide_iced::Paint;
 use glide_iced::style::{self, R3, SP2, SP4};
 use glide_iced::widgets;
@@ -41,6 +43,13 @@ pub enum Frame {
     Floating,
     Maximized,
     Fullscreen,
+}
+
+static REPORTED: Mutex<Frame> = Mutex::new(Frame::Floating);
+
+fn news(frame: Frame, known: Frame, reported: &Mutex<Frame>) -> bool {
+    let reported = std::mem::replace(&mut *reported.lock().unwrap_or_else(PoisonError::into_inner), frame);
+    frame != reported || frame != known
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -151,16 +160,18 @@ impl Window {
             Action::Resize(direction) => window::latest().and_then(move |id| window::drag_resize(id, direction)),
             Action::Resized(size) => {
                 self.size = size;
-                window::latest().and_then(|id| {
+                let known = self.frame;
+                window::latest().and_then(move |id| {
                     window::is_maximized(id).then(move |maximized| {
-                        window::mode(id).map(move |mode| {
-                            Action::Framed(if mode == window::Mode::Fullscreen {
+                        window::mode(id).then(move |mode| {
+                            let frame = if mode == window::Mode::Fullscreen {
                                 Frame::Fullscreen
                             } else if maximized {
                                 Frame::Maximized
                             } else {
                                 Frame::Floating
-                            })
+                            };
+                            if news(frame, known, &REPORTED) { Task::done(Action::Framed(frame)) } else { Task::none() }
                         })
                     })
                 })
@@ -415,6 +426,18 @@ mod tests {
             assert!(window.edge_to_edge());
             assert_eq!(window.corner(), 0.0);
         }
+    }
+
+    #[test]
+    fn a_resize_reports_the_frame_only_when_it_is_news() {
+        let reported = Mutex::new(Frame::Floating);
+        assert!(!news(Frame::Floating, Frame::Floating, &reported), "a plain resize changes no frame");
+        assert!(news(Frame::Maximized, Frame::Floating, &reported));
+        assert!(
+            news(Frame::Floating, Frame::Floating, &reported),
+            "restored before the window heard it was maximized: the maximized report still on its way must not win"
+        );
+        assert!(news(Frame::Floating, Frame::Maximized, &reported), "a window that knows better is told again");
     }
 
     #[test]

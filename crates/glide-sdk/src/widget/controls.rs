@@ -6,14 +6,17 @@ use glide_iced::Paint;
 use glide_iced::style::to_iced;
 use glide_theme::motion;
 use glide_theme::shape::{R1, R2};
+use iced::advanced::layout::Layout;
+use iced::advanced::widget::{Tree, Widget, tree};
+use iced::advanced::{Clipboard, Shell};
 use iced::keyboard::key::Named;
+use iced::widget::canvas as surface;
 use iced::widget::canvas::{self, Action, Frame, Geometry, LineCap, Path, Stroke};
-use iced::widget::{canvas as surface, mouse_area};
-use iced::{Color, Element, Event, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, mouse, window};
+use iced::{Color, Element, Event, Point, Radians, Rectangle, Renderer, Size, Theme, Vector, mouse, touch, window};
 
 use super::focus::{activatable, focusable};
 use super::mix;
-use crate::anim::{Motion, Speed, onscreen, phase};
+use crate::anim::{Motion, STEADY_FRAME, Speed, onscreen, phase};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Pointer {
@@ -79,7 +82,9 @@ pub struct Sketch {
 }
 
 impl Sketch {
-    fn draw(&self, renderer: &Renderer, size: Size, key: &[f32], draw: impl FnOnce(&mut Frame)) -> Vec<Geometry> {
+    pub(super) fn draw(
+        &self, renderer: &Renderer, size: Size, key: &[f32], draw: impl FnOnce(&mut Frame),
+    ) -> Vec<Geometry> {
         let key = fingerprint(key, size);
         if self.key.get() != Some(key) {
             self.cache.clear();
@@ -98,7 +103,7 @@ fn fingerprint(values: &[f32], size: Size) -> u64 {
     hasher.finish()
 }
 
-fn colour_bits(color: Color) -> [f32; 4] {
+pub(super) fn colour_bits(color: Color) -> [f32; 4] {
     [color.r, color.g, color.b, color.a]
 }
 
@@ -213,10 +218,71 @@ impl<M> canvas::Program<M> for Switch {
     }
 }
 
-fn clickable<'a, M: Clone + 'a>(element: Element<'a, M>, message: Option<M>) -> Element<'a, M> {
+struct Click<'a, M> {
+    content: Element<'a, M>,
+    message: M,
+}
+
+#[derive(Default)]
+struct Pressed(bool);
+
+impl<M: Clone> Widget<M, Theme, Renderer> for Click<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Pressed>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Pressed::default())
+    }
+
+    forward!(content: children, diff, size, size_hint, layout, operate, draw, overlay<M>);
+
+    fn update(
+        &mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
+        clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle,
+    ) {
+        self.content.as_widget_mut().update(
+            &mut tree.children[0],
+            event,
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        let Pressed(pressed) = tree.state.downcast_mut();
+        let over = !shell.is_event_captured() && cursor.is_over(layout.bounds());
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. }) => *pressed = over,
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. })
+                if std::mem::take(pressed) && over =>
+            {
+                shell.publish(self.message.clone());
+            }
+            Event::Touch(touch::Event::FingerLost { .. }) | Event::Window(window::Event::Unfocused) => {
+                *pressed = false;
+            }
+            _ => {}
+        }
+    }
+
+    fn mouse_interaction(
+        &self, tree: &Tree, layout: Layout<'_>, cursor: mouse::Cursor, viewport: &Rectangle, renderer: &Renderer,
+    ) -> mouse::Interaction {
+        match self.content.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer) {
+            mouse::Interaction::None if cursor.is_over(layout.bounds()) => mouse::Interaction::Pointer,
+            interaction => interaction,
+        }
+    }
+}
+
+pub(super) fn clickable<'a, M: Clone + 'a>(element: impl Into<Element<'a, M>>, message: Option<M>) -> Element<'a, M> {
     match message {
-        Some(message) => mouse_area(element).on_release(message).interaction(mouse::Interaction::Pointer).into(),
-        None => element,
+        Some(message) => Element::new(Click { content: element.into(), message }),
+        None => element.into(),
     }
 }
 
@@ -235,7 +301,7 @@ pub fn sized_switch<'a, M: Clone + 'a>(
     let message = on_toggle.map(|toggle| toggle(!on));
     let canvas =
         surface(Switch { paint: *paint, on, enabled: message.is_some(), size }).width(track.width).height(track.height);
-    activatable(paint, clickable(canvas.into(), message.clone()), track.height / 2.0, message)
+    activatable(paint, clickable(canvas, message.clone()), track.height / 2.0, message)
 }
 
 pub(crate) fn switch_face<'a, M: 'a>(paint: &Paint, on: bool, enabled: bool) -> Element<'a, M> {
@@ -383,11 +449,13 @@ pub(crate) fn mark<'a, M: 'a>(paint: &Paint, check: Check, round: bool, enabled:
     surface(CheckBox { paint: *paint, check, enabled, round }).width(CHECK).height(CHECK).into()
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Default)]
 pub struct Drag {
     pointer: Pointer,
     value: Option<Motion>,
     dragging: bool,
+    sent: Option<f32>,
+    sketch: Sketch,
 }
 
 struct Slider<'a, M> {
@@ -453,15 +521,20 @@ impl<M: Clone> canvas::Program<M> for Slider<'_, M> {
             motion.to(target, Speed::SLIDE)
         };
         changed |= state.pointer.track(event, bounds, cursor, enabled);
-        let publish = |x: f32| self.on_change.as_ref().map(|change| change(self.value_at(bounds, x)));
+        let publish = |value: f32| self.on_change.as_ref().map(|change| change(value));
         match event {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if enabled && cursor.is_over(bounds) => {
                 state.dragging = true;
-                let message = cursor.position().and_then(|point| publish(point.x));
+                state.sent = cursor.position().map(|point| self.value_at(bounds, point.x));
+                let message = state.sent.and_then(publish);
                 return Some(message.map_or_else(Action::request_redraw, Action::publish).and_capture());
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.dragging => {
-                return publish(position.x).map(|message| Action::publish(message).and_capture());
+                let value = self.value_at(bounds, position.x);
+                if state.sent.replace(value) == Some(value) {
+                    return Some(if changed { Action::request_redraw().and_capture() } else { Action::capture() });
+                }
+                return publish(value).map(|message| Action::publish(message).and_capture());
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Window(window::Event::Unfocused)
@@ -480,25 +553,25 @@ impl<M: Clone> canvas::Program<M> for Slider<'_, M> {
     fn draw(&self, state: &Drag, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let paint = &self.paint;
         let fraction = state.value.map_or_else(|| self.fraction(self.value), |motion| motion.value(Speed::SLIDE));
-        let mut frame = Frame::new(renderer, bounds.size());
         let middle = bounds.height / 2.0;
         let rail = 6.0;
         let span = bounds.width - THUMB;
         let x = THUMB / 2.0 + span * fraction;
-        frame.fill(
-            &Path::rounded_rectangle(Point::new(0.0, middle - rail / 2.0), Size::new(bounds.width, rail), R1.into()),
-            paint.fill_2(),
-        );
         let fill = if self.on_change.is_some() { paint.acc_bg() } else { paint.fg_4() };
-        frame.fill(&Path::rounded_rectangle(Point::new(0.0, middle - rail / 2.0), Size::new(x, rail), R1.into()), fill);
         let ring = 4.0 * state.pointer.hover() + 2.0 * if state.dragging { 1.0 } else { state.pointer.press() };
-        let center = Point::new(x, middle);
-        if ring > 0.05 {
-            frame.fill(&Path::circle(center, THUMB / 2.0 + ring), paint.acc_ring());
-        }
-        shadowed_circle(&mut frame, center, THUMB / 2.0, fill, 0.18 * paint.alpha);
-        frame.fill(&Path::circle(center, THUMB / 2.0 - 4.0), Color::WHITE.scale_alpha(paint.alpha));
-        vec![frame.into_geometry()]
+        let mut key = vec![x, ring, paint.alpha];
+        key.extend([fill, paint.fill_2(), paint.acc_ring()].into_iter().flat_map(colour_bits));
+        state.sketch.draw(renderer, bounds.size(), &key, |frame| {
+            let start = Point::new(0.0, middle - rail / 2.0);
+            frame.fill(&Path::rounded_rectangle(start, Size::new(bounds.width, rail), R1.into()), paint.fill_2());
+            frame.fill(&Path::rounded_rectangle(start, Size::new(x, rail), R1.into()), fill);
+            let center = Point::new(x, middle);
+            if ring > 0.05 {
+                frame.fill(&Path::circle(center, THUMB / 2.0 + ring), paint.acc_ring());
+            }
+            shadowed_circle(frame, center, THUMB / 2.0, fill, 0.18 * paint.alpha);
+            frame.fill(&Path::circle(center, THUMB / 2.0 - 4.0), Color::WHITE.scale_alpha(paint.alpha));
+        })
     }
 
     fn mouse_interaction(&self, state: &Drag, bounds: Rectangle, cursor: mouse::Cursor) -> mouse::Interaction {
@@ -566,15 +639,16 @@ pub fn zoom_control<'a, M: Clone + 'a>(
     .into()
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 pub struct Bar {
     value: Option<Motion>,
     started: Instant,
+    sketch: Sketch,
 }
 
 impl Default for Bar {
     fn default() -> Self {
-        Self { value: None, started: Instant::now() }
+        Self { value: None, started: Instant::now(), sketch: Sketch::default() }
     }
 }
 
@@ -592,10 +666,7 @@ impl<M> canvas::Program<M> for Progress {
 
     fn update(&self, state: &mut Bar, event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<Action<M>> {
         let Some(fraction) = self.fraction else {
-            let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_)))
-                && !motion::is_disabled()
-                && !self.paused;
-            return redraw.then(Action::request_redraw);
+            return if self.paused { None } else { turning(event) };
         };
         let motion = state.value.get_or_insert_with(|| Motion::at(fraction));
         let changed = motion.to(fraction, Speed::SLIDE);
@@ -606,16 +677,12 @@ impl<M> canvas::Program<M> for Progress {
 
     fn draw(&self, state: &Bar, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
         let paint = &self.paint;
-        let mut frame = Frame::new(renderer, bounds.size());
         let top = (bounds.height - self.height) / 2.0;
         let radius = (self.height / 2.0).min(R1);
-        frame.fill(
-            &Path::rounded_rectangle(Point::new(0.0, top), Size::new(bounds.width, self.height), radius.into()),
-            paint.fill_2(),
-        );
+        let still = self.fraction.is_some() || motion::is_disabled() || self.paused;
         let (start, width) = if let Some(fraction) = self.fraction {
             (0.0, bounds.width * state.value.map_or(fraction, |motion| motion.value(Speed::SLIDE)))
-        } else if motion::is_disabled() || self.paused {
+        } else if still {
             (bounds.width * 0.33, bounds.width * 0.34)
         } else {
             let width = bounds.width * 0.34;
@@ -624,12 +691,24 @@ impl<M> canvas::Program<M> for Progress {
         };
         let left = start.max(0.0);
         let right = (start + width).min(bounds.width);
-        if right > left {
-            frame.fill(
-                &Path::rounded_rectangle(Point::new(left, top), Size::new(right - left, self.height), radius.into()),
-                if self.paused { paint.fg_3() } else { paint.acc_bg() },
-            );
+        let fill = if self.paused { paint.fg_3() } else { paint.acc_bg() };
+        let draw = |frame: &mut Frame| {
+            let mut bar = |from: f32, to: f32, colour: Color| {
+                let size = Size::new(to - from, self.height);
+                frame.fill(&Path::rounded_rectangle(Point::new(from, top), size, radius.into()), colour);
+            };
+            bar(0.0, bounds.width, paint.fill_2());
+            if right > left {
+                bar(left, right, fill);
+            }
+        };
+        if still {
+            let mut key = vec![left, right];
+            key.extend([fill, paint.fill_2()].into_iter().flat_map(colour_bits));
+            return state.sketch.draw(renderer, bounds.size(), &key, draw);
         }
+        let mut frame = Frame::new(renderer, bounds.size());
+        draw(&mut frame);
         vec![frame.into_geometry()]
     }
 }
@@ -733,12 +812,20 @@ struct Spinner {
 
 const TURN: Duration = Duration::from_millis(900);
 
+fn turning<M>(event: &Event) -> Option<Action<M>> {
+    match event {
+        Event::Window(window::Event::RedrawRequested(now)) if !motion::is_disabled() => {
+            Some(Action::request_redraw_at(*now + STEADY_FRAME))
+        }
+        _ => None,
+    }
+}
+
 impl<M> canvas::Program<M> for Spinner {
     type State = Bar;
 
     fn update(&self, _: &mut Bar, event: &Event, _: Rectangle, _: mouse::Cursor) -> Option<Action<M>> {
-        let redraw = matches!(event, Event::Window(window::Event::RedrawRequested(_))) && !motion::is_disabled();
-        redraw.then(Action::request_redraw)
+        turning(event)
     }
 
     fn draw(&self, state: &Bar, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
@@ -829,6 +916,63 @@ mod tests {
         assert!((free.value_at(bounds, 10.0 + THUMB / 2.0 + 100.0) - 50.0).abs() < 0.01);
         assert_eq!(slider(25.0).value_at(bounds, 10.0 + THUMB / 2.0 + 70.0), 25.0);
         assert_eq!(free.fraction(150.0), 1.0);
+    }
+
+    #[test]
+    fn a_dragged_slider_speaks_only_when_its_value_changes() {
+        use canvas::Program as _;
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(118.0, 30.0));
+        let slider = slider(25.0);
+        let mut state = Drag::default();
+        let mut send = |event: Event, x: f32| {
+            let cursor = mouse::Cursor::Available(Point::new(x, 15.0));
+            slider.update(&mut state, &event, bounds, cursor).and_then(|action| action.into_inner().0)
+        };
+        let moved = |x: f32| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, 15.0) });
+        let at = |value: f32| THUMB / 2.0 + value;
+        assert_eq!(send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), at(50.0)), Some(50.0));
+        assert_eq!(send(moved(at(52.0)), at(52.0)), None, "the same step");
+        assert_eq!(send(moved(at(74.0)), at(74.0)), Some(75.0));
+        assert_eq!(send(moved(at(76.0)), at(76.0)), None);
+        assert_eq!(send(moved(at(50.0)), at(50.0)), Some(50.0), "the way back is news again");
+        send(Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)), at(50.0));
+        assert_eq!(send(Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)), at(50.0)), Some(50.0));
+    }
+
+    #[test]
+    fn a_control_answers_only_a_click_that_began_on_it() {
+        use iced::advanced::layout::Limits;
+        let paint = Paint::new(glide_theme::Appearance::Dark, glide_theme::Accent::Blue);
+        let mut element: Element<'_, bool> = switch(&paint, false, Some(|on| on));
+        let mut tree = Tree::new(&element);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let node =
+            element.as_widget_mut().layout(&mut tree, &renderer, &Limits::new(Size::ZERO, Size::new(99.0, 99.0)));
+        let mut messages = Vec::new();
+        let mut send = |event: mouse::Event, x: f32| {
+            let mut shell = Shell::new(&mut messages);
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Mouse(event),
+                Layout::new(&node),
+                mouse::Cursor::Available(Point::new(x, 10.0)),
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut shell,
+                &Rectangle::with_size(Size::new(99.0, 99.0)),
+            );
+            messages.len()
+        };
+        let (press, release) =
+            (mouse::Event::ButtonPressed(mouse::Button::Left), mouse::Event::ButtonReleased(mouse::Button::Left));
+        assert_eq!(send(release, 10.0), 0, "a drag that ends here is not a click");
+        send(press, 80.0);
+        assert_eq!(send(release, 10.0), 0, "neither is a press that began beside it");
+        send(press, 10.0);
+        assert_eq!(send(release, 80.0), 0, "leaving before the release takes the click back");
+        assert_eq!(send(release, 10.0), 0);
+        send(press, 10.0);
+        assert_eq!(send(release, 10.0), 1);
     }
 
     #[test]

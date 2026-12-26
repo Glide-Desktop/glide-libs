@@ -70,7 +70,6 @@ impl Text<'_> {
 struct Key {
     style: TextStyle,
     font: Font,
-    width: Option<f32>,
     wrap: Wrapping,
     align: alignment::Horizontal,
     revision: u64,
@@ -80,8 +79,31 @@ struct Key {
 struct State {
     content: String,
     key: Option<Key>,
+    width: Option<f32>,
     buffer: Option<Arc<cosmic_text::Buffer>>,
     measured: Size,
+    one_line: bool,
+}
+
+impl State {
+    fn settle(
+        &mut self, mut buffer: Arc<cosmic_text::Buffer>, system: &mut cosmic_text::FontSystem,
+        align: Option<cosmic_text::Align>,
+    ) {
+        let (measured, right_to_left) = text::measure(&buffer);
+        let one_line = buffer.layout_runs().nth(1).is_none();
+        if align.is_some() && !one_line {
+            let lines = Arc::make_mut(&mut buffer);
+            lines.set_size(system, Some(measured.width.ceil()), None);
+            for line in &mut lines.lines {
+                line.set_align(align);
+            }
+            lines.shape_until_scroll(system, false);
+        }
+        self.buffer = Some(buffer);
+        self.measured = measured;
+        self.one_line = one_line && !right_to_left;
+    }
 }
 
 impl<Message> Widget<Message, Theme, Renderer> for Text<'_> {
@@ -97,43 +119,51 @@ impl<Message> Widget<Message, Theme, Renderer> for Text<'_> {
     fn layout(&mut self, tree: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
         let limits = limits.width(self.width);
         let state = tree.state.downcast_mut::<State>();
+        let width = (self.wrapping != Wrapping::None).then(|| limits.max().width);
         let key = Key {
             style: self.style,
             font: self.font,
-            width: (self.wrapping != Wrapping::None).then(|| limits.max().width),
             wrap: self.wrapping,
             align: self.align,
             revision: crate::font::revision(),
         };
-        if state.key.as_ref() != Some(&key) || state.content != *self.content {
+        let align = match self.align {
+            alignment::Horizontal::Left => None,
+            alignment::Horizontal::Center => Some(cosmic_text::Align::Center),
+            alignment::Horizontal::Right => Some(cosmic_text::Align::Right),
+        };
+        let shaped = state.buffer.take_if(|_| state.key.as_ref() == Some(&key) && state.content == *self.content);
+        if let Some(mut buffer) = shaped {
+            let fits = state.one_line && width.is_none_or(|width| state.measured.width <= width);
+            if state.width == width || fits {
+                state.buffer = Some(buffer);
+            } else {
+                let mut system = text::font_system().write().unwrap_or_else(std::sync::PoisonError::into_inner);
+                let lines = Arc::make_mut(&mut buffer);
+                for line in &mut lines.lines {
+                    line.set_align(None);
+                }
+                lines.set_size(system.raw(), width, None);
+                lines.shape_until_scroll(system.raw(), false);
+                state.settle(buffer, system.raw(), align);
+            }
+        } else {
             let mut system = text::font_system().write().unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut buffer = cosmic_text::Buffer::new(
                 system.raw(),
                 cosmic_text::Metrics::new(self.style.size_px, self.style.line_height_px),
             );
-            buffer.set_size(system.raw(), key.width, None);
+            buffer.set_size(system.raw(), width, None);
             buffer.set_wrap(system.raw(), text::to_wrap(self.wrapping));
             let attributes = self.attributes();
             buffer.set_text(system.raw(), &self.content, &attributes, cosmic_text::Shaping::Advanced, None);
             buffer.shape_until_scroll(system.raw(), false);
-            state.measured = text::measure(&buffer).0;
-            let align = match self.align {
-                alignment::Horizontal::Left => None,
-                alignment::Horizontal::Center => Some(cosmic_text::Align::Center),
-                alignment::Horizontal::Right => Some(cosmic_text::Align::Right),
-            };
-            if align.is_some() && buffer.layout_runs().nth(1).is_some() {
-                buffer.set_size(system.raw(), Some(state.measured.width.ceil()), None);
-                for line in &mut buffer.lines {
-                    line.set_align(align);
-                }
-                buffer.shape_until_scroll(system.raw(), false);
-            }
-            state.buffer = Some(Arc::new(buffer));
+            state.settle(Arc::new(buffer), system.raw(), align);
             state.key = Some(key);
             state.content.clear();
             state.content.push_str(&self.content);
         }
+        state.width = width;
         layout::Node::new(limits.resolve(self.width, Length::Shrink, state.measured))
     }
     fn draw(
@@ -217,5 +247,37 @@ mod tests {
         assert_eq!(node.size().width, 80.0);
         assert!(measured.width <= 80.0, "shaped {measured:?} wider than the label");
         assert!(measured.height > TextStyle::WIN_TITLE.line_height_px, "the label wraps onto a second line");
+    }
+
+    #[test]
+    fn a_label_laid_out_at_another_width_equals_a_fresh_one() {
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(Font::DEFAULT, iced::Pixels(14.0)));
+        let at = |tree: &mut Tree, content: &'static str, align: alignment::Horizontal, width: f32| {
+            let mut label = text(content, TextStyle::BODY).align_x(align);
+            let limits = layout::Limits::new(Size::ZERO, Size::new(width, 900.0));
+            <Text<'_> as Widget<(), Theme, Renderer>>::layout(&mut label, tree, &renderer, &limits);
+            let state = tree.state.downcast_ref::<State>();
+            let buffer = state.buffer.as_ref().expect("a shaped label");
+            let glyphs: Vec<(usize, i32)> = buffer
+                .layout_runs()
+                .flat_map(|run| run.glyphs.iter().map(move |glyph| (run.line_i, glyph.x.round() as i32)))
+                .collect();
+            (state.measured, glyphs)
+        };
+        for content in
+            ["Short", "A label long enough to wrap onto several lines", "Two\nparagraphs of text", "שלום עולם"]
+        {
+            for align in [alignment::Horizontal::Left, alignment::Horizontal::Center, alignment::Horizontal::Right] {
+                let fresh = || Tree::new(&text("", TextStyle::BODY) as &dyn Widget<(), Theme, Renderer>);
+                let mut kept = fresh();
+                for width in [600.0, 90.0, 120.0, 91.0, 600.0] {
+                    assert_eq!(
+                        at(&mut kept, content, align, width),
+                        at(&mut fresh(), content, align, width),
+                        "{content:?} {align:?} at {width}"
+                    );
+                }
+            }
+        }
     }
 }

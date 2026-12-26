@@ -59,38 +59,43 @@ fn fill(renderer: &mut Renderer, x: f32, y: f32, width: f32, height: f32, color:
     }
 }
 
-fn segments(arms: [u8; 4], cell: Rectangle) -> Vec<Rectangle> {
+fn offsets(weight: u8) -> &'static [f32] {
+    match weight {
+        0 => &[],
+        DOUBLE => &[-1.0, 1.0],
+        _ => &[0.0],
+    }
+}
+
+fn segments(arms: [u8; 4], cell: Rectangle) -> impl Iterator<Item = Rectangle> {
     let stroke = (cell.width / 8.0).round().max(1.0);
     let cx = (cell.x + cell.width / 2.0 - stroke / 2.0).round();
     let cy = (cell.y + cell.height / 2.0 - stroke / 2.0).round();
     let (right, bottom) = (cell.x + cell.width, cell.y + cell.height);
     let [up, east, down, west] = arms;
-    let thickness = |weight: u8| if weight == HEAVY { stroke * 2.0 } else { stroke };
-    let offsets = |weight: u8| match weight {
-        0 => Vec::new(),
-        DOUBLE => vec![-stroke, stroke],
-        _ => vec![0.0],
+    let thickness = move |weight: u8| if weight == HEAVY { stroke * 2.0 } else { stroke };
+    let reach = move |weight: u8| if weight == DOUBLE { stroke } else { 0.0 };
+    let places = move |weight: u8| {
+        let shift = (thickness(weight) - stroke) / 2.0;
+        offsets(weight).iter().map(move |offset| offset * stroke - shift)
     };
-    let reach = |weight: u8| if weight == DOUBLE { stroke } else { 0.0 };
-    let shift = |weight: u8| (thickness(weight) - stroke) / 2.0;
-    let mut out = Vec::new();
-    for offset in offsets(east) {
+    let east = places(east).map(move |at| {
         let x = cx - reach(east);
-        out.push(Rectangle { x, y: cy + offset - shift(east), width: right - x, height: thickness(east) });
-    }
-    for offset in offsets(west) {
+        Rectangle { x, y: cy + at, width: right - x, height: thickness(east) }
+    });
+    let west = places(west).map(move |at| {
         let width = cx - cell.x + stroke + reach(west);
-        out.push(Rectangle { x: cell.x, y: cy + offset - shift(west), width, height: thickness(west) });
-    }
-    for offset in offsets(up) {
+        Rectangle { x: cell.x, y: cy + at, width, height: thickness(west) }
+    });
+    let up = places(up).map(move |at| {
         let height = cy - cell.y + stroke + reach(up);
-        out.push(Rectangle { x: cx + offset - shift(up), y: cell.y, width: thickness(up), height });
-    }
-    for offset in offsets(down) {
+        Rectangle { x: cx + at, y: cell.y, width: thickness(up), height }
+    });
+    let down = places(down).map(move |at| {
         let y = cy - reach(down);
-        out.push(Rectangle { x: cx + offset - shift(down), y, width: thickness(down), height: bottom - y });
-    }
-    out
+        Rectangle { x: cx + at, y, width: thickness(down), height: bottom - y }
+    });
+    east.chain(west).chain(up).chain(down)
 }
 
 fn eighths(renderer: &mut Renderer, glyph: char, cell: Rectangle, color: Color) -> bool {
@@ -164,15 +169,15 @@ mod tests {
     #[test]
     fn straight_lines_only_cover_their_own_axis_and_span_the_cell() {
         let cell = Rectangle { x: 10.0, y: 20.0, width: 8.0, height: 16.0 };
-        let horizontal = segments(arms('─').unwrap(), cell);
+        let horizontal: Vec<_> = segments(arms('─').unwrap(), cell).collect();
         assert_eq!(horizontal.len(), 2);
         assert!(horizontal.iter().all(|segment| segment.height == 1.0));
         let left = horizontal.iter().map(|segment| segment.x).fold(f32::MAX, f32::min);
         let right = horizontal.iter().map(|segment| segment.x + segment.width).fold(f32::MIN, f32::max);
         assert_eq!((left, right), (cell.x, cell.x + cell.width));
-        let vertical = segments(arms('│').unwrap(), cell);
-        assert!(vertical.iter().all(|segment| segment.width == 1.0));
-        assert_eq!(segments(arms('═').unwrap(), cell).len(), 4);
+        let mut vertical = segments(arms('│').unwrap(), cell);
+        assert!(vertical.all(|segment| segment.width == 1.0));
+        assert_eq!(segments(arms('═').unwrap(), cell).count(), 4);
     }
 
     #[test]

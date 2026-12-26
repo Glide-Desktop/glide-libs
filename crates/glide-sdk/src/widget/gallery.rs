@@ -1,16 +1,24 @@
+use std::ops::Range;
 use std::rc::Rc;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 use glide_iced::Paint;
 use glide_iced::style::{R2, R3, SP1, SP2};
 use glide_theme::TextStyle;
 use glide_theme::shape::R1;
+use iced::advanced::image::Renderer as _;
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{Tree, Widget};
 use iced::widget::canvas::{self, Action, Frame, Geometry, LineCap, Path, Stroke};
 use iced::widget::{Space, canvas as surface, column, container, image, mouse_area, row, stack, svg};
 use iced::{
     Alignment, Background, Border, Color, ContentFit, Element, Event, Fill, Length, Point, Rectangle, Renderer, Shadow,
-    Size, Theme, Vector, mouse,
+    Size, Theme, Vector, mouse, window,
 };
 
+use super::controls::{Sketch, colour_bits};
 use super::{stepped_slider, text, tooltip};
 use crate::anim::{Speed, animate};
 
@@ -395,31 +403,35 @@ struct Histogram {
 }
 
 impl<M> canvas::Program<M> for Histogram {
-    type State = ();
+    type State = Sketch;
 
-    fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        frame.fill(&Path::rounded_rectangle(Point::ORIGIN, bounds.size(), R2.into()), self.paint.fill_1());
-        let peak = self.bins.iter().flatten().copied().max().unwrap_or(1).max(1) as f32;
-        let colours = [
-            Color::from_rgba8(240, 121, 111, 0.30),
-            Color::from_rgba8(98, 214, 155, 0.32),
-            Color::from_rgba8(91, 155, 236, 0.38),
-        ];
-        for (channel, colour) in self.bins.iter().zip(colours) {
-            let step = bounds.width / (channel.len() - 1) as f32;
-            let path = Path::new(|builder| {
-                builder.move_to(Point::new(0.0, bounds.height));
-                for (index, &count) in channel.iter().enumerate() {
-                    let level = (count as f32 / peak).sqrt();
-                    builder.line_to(Point::new(index as f32 * step, bounds.height - level * (bounds.height - 4.0)));
-                }
-                builder.line_to(Point::new(bounds.width, bounds.height));
-                builder.close();
-            });
-            frame.fill(&path, colour);
-        }
-        vec![frame.into_geometry()]
+    fn draw(
+        &self, sketch: &Sketch, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut key: Vec<f32> = self.bins.iter().flatten().map(|count| *count as f32).collect();
+        key.extend(colour_bits(self.paint.fill_1()));
+        sketch.draw(renderer, bounds.size(), &key, |frame| {
+            frame.fill(&Path::rounded_rectangle(Point::ORIGIN, bounds.size(), R2.into()), self.paint.fill_1());
+            let peak = self.bins.iter().flatten().copied().max().unwrap_or(1).max(1) as f32;
+            let colours = [
+                Color::from_rgba8(240, 121, 111, 0.30),
+                Color::from_rgba8(98, 214, 155, 0.32),
+                Color::from_rgba8(91, 155, 236, 0.38),
+            ];
+            for (channel, colour) in self.bins.iter().zip(colours) {
+                let step = bounds.width / (channel.len() - 1) as f32;
+                let path = Path::new(|builder| {
+                    builder.move_to(Point::new(0.0, bounds.height));
+                    for (index, &count) in channel.iter().enumerate() {
+                        let level = (count as f32 / peak).sqrt();
+                        builder.line_to(Point::new(index as f32 * step, bounds.height - level * (bounds.height - 4.0)));
+                    }
+                    builder.line_to(Point::new(bounds.width, bounds.height));
+                    builder.close();
+                });
+                frame.fill(&path, colour);
+            }
+        })
     }
 }
 
@@ -428,31 +440,57 @@ pub fn histogram<'a, M: 'a>(paint: &Paint, bins: [[u32; 64]; 3]) -> Element<'a, 
     surface(Histogram { bins, paint: *paint }).width(Fill).height(HISTOGRAM).into()
 }
 
-struct Checks;
+const CELLS: u32 = 32;
+const TILE: f32 = CELLS as f32 * 8.0;
 
-impl<M> canvas::Program<M> for Checks {
-    type State = ();
+static CHECKS: LazyLock<image::Handle> = LazyLock::new(|| {
+    let cell = |at: u32| {
+        if (at / CELLS + at % CELLS).is_multiple_of(2) { [0xcf, 0xcc, 0xc7, 0xff] } else { [0xe8, 0xe6, 0xe2, 0xff] }
+    };
+    image::Handle::from_rgba(CELLS, CELLS, (0..CELLS * CELLS).flat_map(cell).collect::<Vec<u8>>())
+});
 
-    fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let light = Color::from_rgb8(0xe8, 0xe6, 0xe2);
-        let dark = Color::from_rgb8(0xcf, 0xcc, 0xc7);
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), light);
-        let cell = 8.0;
-        let columns = (bounds.width / cell).ceil() as usize;
-        let rows = (bounds.height / cell).ceil() as usize;
-        for row in 0..rows {
-            for column in (row % 2..columns).step_by(2) {
-                frame.fill_rectangle(Point::new(column as f32 * cell, row as f32 * cell), Size::new(cell, cell), dark);
+struct Checks {
+    size: Size,
+}
+
+fn tiles(from: f32, to: f32) -> Range<i32> {
+    (from / TILE).floor() as i32..(to / TILE).ceil() as i32
+}
+
+impl<M> Widget<M, Theme, Renderer> for Checks {
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.size.width), Length::Fixed(self.size.height))
+    }
+
+    fn layout(&mut self, _: &mut Tree, _: &Renderer, limits: &layout::Limits) -> layout::Node {
+        layout::atomic(limits, self.size.width, self.size.height)
+    }
+
+    fn draw(
+        &self, _: &Tree, renderer: &mut Renderer, _: &Theme, _: &renderer::Style, layout: Layout<'_>, _: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let origin = layout.position();
+        let Some(visible) = layout.bounds().intersection(viewport) else { return };
+        let (left, top) = (visible.x - origin.x, visible.y - origin.y);
+        for row in tiles(top, top + visible.height) {
+            for column in tiles(left, left + visible.width) {
+                let at = origin + Vector::new(column as f32, row as f32) * TILE;
+                let tile = iced::advanced::image::Image {
+                    filter_method: image::FilterMethod::Nearest,
+                    snap: true,
+                    ..iced::advanced::image::Image::new(CHECKS.clone())
+                };
+                renderer.draw_image(tile, Rectangle::new(at, Size::new(TILE, TILE)), visible);
             }
         }
-        vec![frame.into_geometry()]
     }
 }
 
 #[must_use]
 pub fn checkerboard<'a, M: 'a>(width: f32, height: f32) -> Element<'a, M> {
-    surface(Checks).width(width).height(height).into()
+    Element::new(Checks { size: Size::new(width, height) })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -481,11 +519,18 @@ pub struct CropState {
     grip: Option<(Grip, Point, CropRect)>,
 }
 
+type Released<'a, M> = Option<Box<dyn Fn() -> M + 'a>>;
+
+fn released<'a, M: Clone + 'a>(message: Option<M>) -> Released<'a, M> {
+    message.map(|message| Box::new(move || message.clone()) as _)
+}
+
 struct CropOverlay<'a, M> {
     rect: CropRect,
     ratio: Option<f32>,
     aspect: f32,
     on_change: Rc<dyn Fn(CropRect) -> M + 'a>,
+    on_release: Released<'a, M>,
 }
 
 const MIN_CROP: f32 = 0.05;
@@ -543,8 +588,16 @@ fn dragged(start: CropRect, grip: Grip, dx: f32, dy: f32, ratio: Option<f32>) ->
             rect.w = (rect.h * ratio).min(1.0);
             rect.h = rect.w / ratio;
             rect.x = (start.x + start.w / 2.0 - rect.w / 2.0).clamp(0.0, 1.0 - rect.w);
+            if matches!(grip, Grip::North) {
+                rect.y = bottom - rect.h;
+            }
         } else {
-            rect.h = (rect.w / ratio).min(1.0);
+            let room = match grip {
+                Grip::NorthEast | Grip::NorthWest => bottom,
+                Grip::SouthEast | Grip::SouthWest => 1.0 - top,
+                _ => 1.0,
+            };
+            rect.h = (rect.w / ratio).min(room);
             rect.w = rect.h * ratio;
             if matches!(grip, Grip::NorthEast | Grip::NorthWest) {
                 rect.y = (bottom - rect.h).max(0.0);
@@ -585,7 +638,7 @@ impl<M> canvas::Program<M> for CropOverlay<'_, M> {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.grip.is_some() => {
                 state.grip = None;
-                Some(Action::request_redraw())
+                Some(self.on_release.as_ref().map_or_else(Action::request_redraw, |release| Action::publish(release())))
             }
             _ => None,
         }
@@ -657,25 +710,60 @@ impl<M> canvas::Program<M> for CropOverlay<'_, M> {
 pub fn crop_overlay<'a, M: 'a>(
     rect: CropRect, ratio: Option<f32>, aspect: f32, width: f32, height: f32, on_change: impl Fn(CropRect) -> M + 'a,
 ) -> Element<'a, M> {
-    surface(CropOverlay { rect, ratio, aspect, on_change: Rc::new(on_change) }).width(width).height(height).into()
+    let on_change = Rc::new(on_change);
+    surface(CropOverlay { rect, ratio, aspect, on_change, on_release: None }).width(width).height(height).into()
+}
+
+#[must_use]
+pub fn crop_overlay_with<'a, M: Clone + 'a>(
+    rect: CropRect, ratio: Option<f32>, aspect: f32, size: Size, on_change: impl Fn(CropRect) -> M + 'a,
+    on_release: Option<M>,
+) -> Element<'a, M> {
+    surface(CropOverlay { rect, ratio, aspect, on_change: Rc::new(on_change), on_release: released(on_release) })
+        .width(size.width)
+        .height(size.height)
+        .into()
 }
 
 #[derive(Debug, Default)]
 pub struct DialState {
     drag: Option<(f32, f32)>,
+    wheel: Option<Turn>,
+    rests_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Turn {
+    from: f32,
+    exact: f32,
+}
+
+impl DialState {
+    fn turned(&mut self, degrees: f32, step: f32) -> Option<f32> {
+        let known = self.wheel.filter(|turn| degrees == turn.from || degrees == half_degrees(turn.exact));
+        let before = known.map_or(degrees, |turn| turn.exact);
+        let exact = (before + step).clamp(-45.0, 45.0);
+        self.wheel = Some(Turn { from: degrees, exact });
+        (half_degrees(exact) != half_degrees(before)).then(|| half_degrees(exact))
+    }
 }
 
 struct Dial<'a, M> {
     degrees: f32,
     on_change: Rc<dyn Fn(f32) -> M + 'a>,
+    on_release: Released<'a, M>,
 }
 
 const TICK: f32 = 14.0;
+const WHEEL_REST: Duration = Duration::from_millis(400);
+
+fn half_degrees(value: f32) -> f32 {
+    (value * 2.0).round() / 2.0
+}
 
 #[must_use]
 pub fn dial_value(start: f32, dx: f32) -> f32 {
-    let value = (start - dx / TICK).clamp(-45.0, 45.0);
-    let value = (value * 2.0).round() / 2.0;
+    let value = half_degrees((start - dx / TICK).clamp(-45.0, 45.0));
     if value.abs() <= 0.5 { 0.0 } else { value }
 }
 
@@ -698,14 +786,24 @@ impl<M> canvas::Program<M> for Dial<'_, M> {
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if state.drag.is_some() => {
                 state.drag = None;
-                Some(Action::request_redraw())
+                Some(self.on_release.as_ref().map_or_else(Action::request_redraw, |release| Action::publish(release())))
             }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) if cursor.is_over(bounds) => {
                 let step = match delta {
                     mouse::ScrollDelta::Lines { y, .. } => *y * 0.5,
                     mouse::ScrollDelta::Pixels { y, .. } => *y / TICK,
                 };
-                Some(Action::publish((self.on_change)(dial_value(self.degrees, -step * TICK))).and_capture())
+                let Some(value) = state.turned(self.degrees, step) else { return Some(Action::capture()) };
+                state.rests_at = self.on_release.as_ref().map(|_| Instant::now() + WHEEL_REST);
+                Some(Action::publish((self.on_change)(value)).and_capture())
+            }
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                let rests_at = state.rests_at?;
+                if *now < rests_at {
+                    return Some(Action::request_redraw_at(rests_at));
+                }
+                state.rests_at = None;
+                self.on_release.as_ref().map(|release| Action::publish(release()))
             }
             _ => None,
         }
@@ -754,7 +852,20 @@ impl<M> canvas::Program<M> for Dial<'_, M> {
 
 #[must_use]
 pub fn straighten_dial<'a, M: 'a>(degrees: f32, on_change: impl Fn(f32) -> M + 'a) -> Element<'a, M> {
-    surface(Dial { degrees, on_change: Rc::new(on_change) }).width(DIAL_WIDTH).height(DIAL_HEIGHT).into()
+    surface(Dial { degrees, on_change: Rc::new(on_change), on_release: None })
+        .width(DIAL_WIDTH)
+        .height(DIAL_HEIGHT)
+        .into()
+}
+
+#[must_use]
+pub fn straighten_dial_with<'a, M: Clone + 'a>(
+    degrees: f32, on_change: impl Fn(f32) -> M + 'a, on_release: Option<M>,
+) -> Element<'a, M> {
+    surface(Dial { degrees, on_change: Rc::new(on_change), on_release: released(on_release) })
+        .width(DIAL_WIDTH)
+        .height(DIAL_HEIGHT)
+        .into()
 }
 
 #[cfg(test)]
@@ -774,6 +885,65 @@ mod tests {
         assert!(tiny.w >= MIN_CROP - 1e-6 && tiny.h >= MIN_CROP - 1e-6);
         let crossed = dragged(start, Grip::SouthEast, -2.0, -2.0, None);
         assert!(crossed.x >= 0.0 && crossed.w >= MIN_CROP - 1e-6 && crossed.h >= MIN_CROP - 1e-6);
+    }
+
+    #[test]
+    fn a_locked_ratio_keeps_every_grip_inside_the_picture_and_the_opposite_edge_in_place() {
+        let start = CropRect { x: 0.2, y: 0.5, w: 0.3, h: 0.3 };
+        for grip in [Grip::North, Grip::NorthEast, Grip::NorthWest, Grip::SouthEast, Grip::SouthWest, Grip::East] {
+            for (dx, dy) in [(0.5, 0.5), (-0.5, -0.5), (0.5, -0.5), (-0.1, 0.1)] {
+                let rect = dragged(start, grip, dx, dy, Some(1.0));
+                assert!((rect.w - rect.h).abs() < 1e-5, "{grip:?} {rect:?}");
+                assert!(rect.x >= -1e-6 && rect.y >= -1e-6, "{grip:?} {rect:?}");
+                assert!(rect.x + rect.w <= 1.0 + 1e-5 && rect.y + rect.h <= 1.0 + 1e-5, "{grip:?} {rect:?}");
+                if matches!(grip, Grip::North | Grip::NorthEast | Grip::NorthWest) {
+                    assert!((rect.y + rect.h - 0.8).abs() < 1e-5, "{grip:?} {rect:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_checkerboard_covers_what_is_seen_and_no_more() {
+        assert_eq!(tiles(0.0, TILE), 0..1);
+        assert_eq!(tiles(TILE - 1.0, TILE + 1.0), 0..2);
+        assert_eq!(tiles(100.0 * TILE, 100.5 * TILE), 100..101);
+    }
+
+    #[test]
+    fn a_wheel_turns_the_dial_by_every_half_degree_it_travels() {
+        let mut state = DialState::default();
+        assert_eq!(state.turned(0.0, 0.5), Some(0.5), "a notch leaves zero");
+        assert_eq!(state.turned(0.0, 0.5), Some(1.0), "a second one before the view was built again counts too");
+        assert_eq!(state.turned(1.0, 0.1), None);
+        assert_eq!(state.turned(1.0, 0.1), None);
+        assert_eq!(state.turned(1.0, 0.1), Some(1.5), "small steps add up");
+        assert_eq!(state.turned(0.0, -0.5), Some(-0.5), "a dial set from outside starts over");
+        assert_eq!(state.turned(45.0, 0.5), None);
+    }
+
+    #[test]
+    fn a_wheel_turn_is_reported_as_done_once_it_rests() {
+        use canvas::Program as _;
+        #[derive(Clone, Debug, PartialEq)]
+        enum Said {
+            Turned(f32),
+            Done,
+        }
+        let dial = Dial { degrees: 0.0, on_change: Rc::new(Said::Turned), on_release: released(Some(Said::Done)) };
+        let bounds = Rectangle::with_size(Size::new(DIAL_WIDTH, DIAL_HEIGHT));
+        let mut state = DialState::default();
+        let mut send = |event: Event| {
+            let cursor = mouse::Cursor::Available(Point::new(9.0, 9.0));
+            dial.update(&mut state, &event, bounds, cursor).and_then(|action| action.into_inner().0)
+        };
+        let redraw = |at: Instant| Event::Window(window::Event::RedrawRequested(at));
+        assert_eq!(send(redraw(Instant::now())), None);
+        let notch = mouse::ScrollDelta::Lines { x: 0.0, y: 1.0 };
+        assert_eq!(send(Event::Mouse(mouse::Event::WheelScrolled { delta: notch })), Some(Said::Turned(0.5)));
+        assert_eq!(send(redraw(Instant::now())), None);
+        assert_eq!(send(redraw(Instant::now() + WHEEL_REST)), Some(Said::Done));
+        assert_eq!(send(redraw(Instant::now() + WHEEL_REST)), None);
     }
 
     #[test]

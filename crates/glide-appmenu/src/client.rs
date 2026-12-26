@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, mpsc},
     time::{Duration, Instant},
 };
@@ -11,6 +11,7 @@ use crate::model::{
     GtkMenus, MenuItem, Source, build_dbusmenu, build_gtk_menu, gtk_action_prefixes, gtk_referenced_groups,
     split_action,
 };
+use crate::registrar::{self, Registered};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum AppMenuEvent {
@@ -29,7 +30,7 @@ enum Request {
     Activate(Source, Activation, Option<String>),
     Opened(Source, Activation),
     Closed(Source, Activation),
-    Changed { sender: String },
+    Changed { sender: String, menus: bool },
     OwnerChanged { name: String, new_owner: String },
     Reconnected(glide_bus::Connection),
 }
@@ -89,15 +90,15 @@ const MAX_BATCH: Duration = Duration::from_millis(150);
 
 fn collect_batch(
     first: Request, rx: &mpsc::Receiver<Request>, quiet: Duration, limit: Duration,
-) -> (BTreeSet<String>, Vec<Request>) {
+) -> (BTreeMap<String, bool>, Vec<Request>) {
     let deadline = std::time::Instant::now() + limit;
-    let mut changed = BTreeSet::new();
+    let mut changed = BTreeMap::new();
     let mut pending = Vec::new();
     let mut next = Some(first);
     while let Some(request) = next.take() {
         match request {
-            Request::Changed { sender } => {
-                changed.insert(sender);
+            Request::Changed { sender, menus } => {
+                *changed.entry(sender).or_insert(false) |= menus;
             }
             other => {
                 pending.push(other);
@@ -145,8 +146,8 @@ fn add_signal_rules(connection: &glide_bus::Connection) -> zbus::Result<()> {
     Ok(())
 }
 
-fn serve_registrar(connection: &glide_bus::Connection, sink: &Sink) {
-    if let Err(err) = crate::registrar::serve(connection, sink.clone()) {
+fn serve_registrar(connection: &glide_bus::Connection, sink: &Sink, registered: &Registered) {
+    if let Err(err) = registrar::serve(connection, sink.clone(), registered) {
         tracing::warn!("could not own the app menu registrar: {err}");
     }
 }
@@ -157,18 +158,19 @@ fn launch(
     let (tx, rx) = mpsc::channel();
 
     add_signal_rules(&connection)?;
+    let registrar = own_registrar.then(|| (sink.clone(), Registered::default()));
 
     {
         let connection = connection.clone();
         let tx = tx.clone();
-        let registrar = own_registrar.then(|| sink.clone());
+        let registrar = registrar.clone();
         std::thread::Builder::new()
             .name("glide-appmenu-signals".into())
             .spawn(move || listen_forever(connection, &tx, reconnect, registrar.as_ref()))?;
     }
 
-    if own_registrar {
-        serve_registrar(&connection, &sink);
+    if let Some((sink, registered)) = &registrar {
+        serve_registrar(&connection, sink, registered);
     }
 
     std::thread::Builder::new().name("glide-appmenu".into()).spawn(move || Worker::new(connection, sink).run(&rx))?;
@@ -178,10 +180,10 @@ fn launch(
 
 fn listen_forever(
     mut connection: glide_bus::Connection, tx: &mpsc::Sender<Request>, reconnect: Option<Reconnect>,
-    registrar: Option<&Sink>,
+    registrar: Option<&(Sink, Registered)>,
 ) {
     loop {
-        if !listen(&connection, tx) {
+        if !listen(&connection, tx, registrar) {
             return;
         }
         let Some(reconnect) = reconnect else {
@@ -201,8 +203,8 @@ fn listen_forever(
             }
         };
         tracing::info!("app menus reconnected to the bus");
-        if let Some(sink) = registrar {
-            serve_registrar(&connection, sink);
+        if let Some((sink, registered)) = registrar {
+            serve_registrar(&connection, sink, registered);
         }
         if tx.send(Request::Reconnected(connection.clone())).is_err() {
             return;
@@ -221,7 +223,13 @@ fn owner_change(message: &zbus::Message) -> Option<(String, String)> {
     Some((name, new_owner))
 }
 
-fn listen(connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>) -> bool {
+fn matters(name: &str, new_owner: &str) -> bool {
+    new_owner.is_empty() || !name.starts_with(':')
+}
+
+fn listen(
+    connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>, registrar: Option<&(Sink, Registered)>,
+) -> bool {
     for message in glide_bus::MessageIterator::from(connection) {
         let Ok(message) = message else {
             continue;
@@ -232,9 +240,13 @@ fn listen(connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>) -> boo
         }
         let interface = header.interface().map(|i| i.as_str().to_string());
         if interface.as_deref() == Some(DBUS_INTERFACE) {
-            if let Some((name, new_owner)) = owner_change(&message)
-                && tx.send(Request::OwnerChanged { name, new_owner }).is_err()
-            {
+            let Some((name, new_owner)) = owner_change(&message).filter(|(name, owner)| matters(name, owner)) else {
+                continue;
+            };
+            if let Some((sink, registered)) = registrar.filter(|_| new_owner.is_empty()) {
+                registrar::forget(connection, registered, sink, &name);
+            }
+            if tx.send(Request::OwnerChanged { name, new_owner }).is_err() {
                 return false;
             }
             continue;
@@ -244,7 +256,8 @@ fn listen(connection: &glide_bus::Connection, tx: &mpsc::Sender<Request>) -> boo
         let Some(sender) = header.sender().map(|s| s.as_str().to_string()) else {
             continue;
         };
-        if relevant && tx.send(Request::Changed { sender }).is_err() {
+        let menus = interface.as_deref() != Some(GTK_ACTIONS_INTERFACE);
+        if relevant && tx.send(Request::Changed { sender, menus }).is_err() {
             return false;
         }
     }
@@ -256,10 +269,20 @@ struct Watched {
     source: Source,
     owner: String,
     groups: Vec<u32>,
+    menus: Option<GtkMenus>,
+    items: Option<Vec<MenuItem>>,
     primed: bool,
     delivered: bool,
     parked: bool,
     retried: bool,
+}
+
+impl Watched {
+    fn forget(&mut self) {
+        self.groups.clear();
+        self.menus = None;
+        self.items = None;
+    }
 }
 
 fn action_path<'a>(prefix: &str, menubar: &'a str, app: Option<&'a str>, window: Option<&'a str>) -> Option<&'a str> {
@@ -363,10 +386,10 @@ impl Worker {
             for request in pending {
                 self.handle(request);
             }
-            for sender in changed {
+            for (sender, menus) in changed {
                 for index in 0..self.watched.len() {
                     if follows(&self.watched[index].owner, &sender) && !self.watched[index].parked {
-                        self.refresh(index);
+                        self.fetch(index, menus);
                     }
                 }
             }
@@ -400,7 +423,7 @@ impl Worker {
             let owner = self.owner_of(self.watched[index].source.bus());
             let watched = &mut self.watched[index];
             watched.owner = owner;
-            watched.groups.clear();
+            watched.forget();
             watched.primed = false;
             self.refresh(index);
         }
@@ -425,6 +448,8 @@ impl Worker {
             source,
             owner,
             groups: Vec::new(),
+            menus: None,
+            items: None,
             primed: false,
             delivered: false,
             parked: false,
@@ -442,7 +467,7 @@ impl Worker {
         if !watched.delivered {
             return;
         }
-        watched.groups.clear();
+        watched.forget();
         watched.parked = true;
         self.watched.push(watched);
         while self.watched.iter().filter(|w| w.parked).count() > PARKED_MENU_LIMIT {
@@ -495,7 +520,7 @@ impl Worker {
             }
             let watched = &mut self.watched[index];
             watched.owner = new_owner.to_string();
-            watched.groups.clear();
+            watched.forget();
             watched.primed = false;
             watched.retried = false;
             self.refresh(index);
@@ -516,16 +541,32 @@ impl Worker {
     }
 
     fn refresh(&mut self, index: usize) {
+        self.fetch(index, true);
+    }
+
+    fn fetch(&mut self, index: usize, menus_changed: bool) {
         let source = self.watched[index].source.clone();
         if !self.watched[index].owner.starts_with(':') {
             self.watched[index].owner = self.owner_of(source.bus());
         }
         let result = match &source {
             Source::Gtk { bus, menubar, app, window } => {
-                let previous = std::mem::take(&mut self.watched[index].groups);
-                self.end_groups(bus, menubar, &previous);
-                self.fetch_gtk(bus, menubar, app.as_deref(), window.as_deref()).map(|(items, groups)| {
-                    self.watched[index].groups = groups;
+                let kept = self.watched[index].menus.take().filter(|_| !menus_changed);
+                let menus = kept.map_or_else(
+                    || {
+                        let previous = std::mem::take(&mut self.watched[index].groups);
+                        self.end_groups(bus, menubar, &previous);
+                        self.fetch_gtk(bus, menubar).map(|(menus, groups)| {
+                            self.watched[index].groups = groups;
+                            menus
+                        })
+                    },
+                    Ok,
+                );
+                menus.map(|menus| {
+                    let actions = self.gtk_actions(bus, menubar, app.as_deref(), window.as_deref(), &menus);
+                    let items = build_gtk_menu(&menus, (0, 0), &actions);
+                    self.watched[index].menus = Some(menus);
                     items
                 })
             }
@@ -543,10 +584,14 @@ impl Worker {
         match result {
             Ok(items) => {
                 watched.retried = false;
-                (self.sink)(AppMenuEvent::Menu { source, items });
+                if watched.items.as_ref() != Some(&items) {
+                    watched.items = Some(items.clone());
+                    (self.sink)(AppMenuEvent::Menu { source, items });
+                }
             }
             Err(err) => {
                 tracing::warn!("app menu for {source:?} is unavailable: {err}");
+                watched.items = None;
                 if matches!(source, Source::Gtk { .. }) && !watched.retried {
                     watched.retried = true;
                     self.retries.push((Instant::now() + RETRY_DELAY, source.clone()));
@@ -581,9 +626,7 @@ impl Worker {
     const GTK_START_ROUNDS: usize = 16;
     const GTK_GROUP_LIMIT: usize = 256;
 
-    fn fetch_gtk(
-        &self, bus: &str, menubar: &str, app: Option<&str>, window: Option<&str>,
-    ) -> zbus::Result<(Vec<MenuItem>, Vec<u32>)> {
+    fn fetch_gtk(&self, bus: &str, menubar: &str) -> zbus::Result<(GtkMenus, Vec<u32>)> {
         let proxy = self.proxy(bus, menubar, GTK_MENUS_INTERFACE)?;
         let mut menus = GtkMenus::new();
         let mut subscribed: BTreeSet<u32> = BTreeSet::new();
@@ -606,18 +649,22 @@ impl Worker {
             }
             wanted = gtk_referenced_groups(&menus).into_iter().filter(|group| !subscribed.contains(group)).collect();
         }
+        Ok((menus, subscribed.into_iter().collect()))
+    }
 
+    fn gtk_actions(
+        &self, bus: &str, menubar: &str, app: Option<&str>, window: Option<&str>, menus: &GtkMenus,
+    ) -> GtkActions {
         let mut actions = GtkActions::new();
         let mut by_path: HashMap<&str, Option<HashMap<String, ActionInfo>>> = HashMap::new();
-        for prefix in gtk_action_prefixes(&menus) {
+        for prefix in gtk_action_prefixes(menus) {
             let Some(path) = action_path(&prefix, menubar, app, window) else { continue };
             let found = by_path.entry(path).or_insert_with(|| self.describe_actions(bus, path));
             if let Some(found) = found {
                 actions.insert(prefix, found.clone());
             }
         }
-        let items = build_gtk_menu(&menus, (0, 0), &actions);
-        Ok((items, subscribed.into_iter().collect()))
+        actions
     }
 
     fn describe_actions(&self, bus: &str, path: &str) -> Option<HashMap<String, ActionInfo>> {
@@ -704,18 +751,37 @@ mod tests {
     }
 
     #[test]
+    fn a_program_that_joins_the_bus_is_no_news() {
+        assert!(!matters(":1.5", ":1.5"));
+        assert!(matters(":1.5", ""));
+        assert!(matters("org.example.App", ":1.5"));
+        assert!(matters("org.example.App", ""));
+    }
+
+    #[test]
+    fn a_batch_remembers_whether_any_change_was_about_the_menus() {
+        let (tx, rx) = mpsc::channel();
+        for menus in [true, false] {
+            tx.send(Request::Changed { sender: ":1.7".into(), menus }).expect("receiver alive");
+        }
+        let first = Request::Changed { sender: ":1.8".into(), menus: false };
+        let (changed, _) = collect_batch(first, &rx, Duration::from_millis(20), Duration::from_secs(5));
+        assert_eq!(changed, BTreeMap::from([(":1.7".into(), true), (":1.8".into(), false)]));
+    }
+
+    #[test]
     fn a_constant_stream_of_changes_cannot_starve_the_worker() {
         let (tx, rx) = mpsc::channel();
         let feeder = std::thread::spawn(move || {
             for _ in 0..400 {
-                if tx.send(Request::Changed { sender: String::from(":1.7") }).is_err() {
+                if tx.send(Request::Changed { sender: String::from(":1.7"), menus: false }).is_err() {
                     return;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
         });
         let started = std::time::Instant::now();
-        let first = Request::Changed { sender: String::from(":1.7") };
+        let first = Request::Changed { sender: String::from(":1.7"), menus: false };
         let (changed, pending) = collect_batch(first, &rx, Duration::from_millis(40), Duration::from_millis(150));
         assert!(started.elapsed() < Duration::from_millis(600));
         assert_eq!(changed.len(), 1);
@@ -739,10 +805,10 @@ mod tests {
     #[test]
     fn a_quiet_queue_returns_after_the_quiet_gap() {
         let (tx, rx) = mpsc::channel::<Request>();
-        tx.send(Request::Changed { sender: String::from(":1.9") }).expect("receiver alive");
+        tx.send(Request::Changed { sender: String::from(":1.9"), menus: false }).expect("receiver alive");
         let started = std::time::Instant::now();
         let (changed, _) = collect_batch(
-            Request::Changed { sender: String::from(":1.8") },
+            Request::Changed { sender: String::from(":1.8"), menus: false },
             &rx,
             Duration::from_millis(20),
             Duration::from_secs(5),

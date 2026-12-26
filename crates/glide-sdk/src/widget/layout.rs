@@ -3,10 +3,16 @@ use glide_iced::style::{self, R2, R3, SP1, SP2, SP3, SP4, SP5};
 use glide_iced::widgets;
 use glide_theme::elevation::Level;
 use glide_theme::{TextStyle, component};
-use iced::widget::{Column, Row, Space, button as control, column, container, mouse_area, row, stack};
-use iced::{Alignment, Background, Border, Color, Element, Fill, Length, Padding, Vector, mouse};
+use iced::advanced::layout::Layout;
+use iced::advanced::widget::{Id, Operation, Tree, Widget, operation, tree};
+use iced::advanced::{Clipboard, Shell};
+use iced::widget::{Column, Row, Space, button as control, column, container, row, stack};
+use iced::{
+    Alignment, Background, Border, Color, Element, Event, Fill, Length, Padding, Rectangle, Renderer, Theme, Vector,
+    keyboard, mouse,
+};
 
-use super::controls::{chevron, switch_face};
+use super::controls::{chevron, clickable, switch_face};
 use super::focus::{activatable, focusable};
 use super::{Icon, Wrapping, icon, mix, separator, text};
 use crate::anim::{Speed, animate, collapse, hover};
@@ -52,8 +58,7 @@ pub fn action_card<'a, M: Clone + 'a>(paint: &Paint, content: impl Into<Element<
         )
     })
     .offset(|value| Vector::new(0.0, -3.0 * value));
-    let control = mouse_area(lifted).on_release(message.clone()).interaction(mouse::Interaction::Pointer);
-    activatable(&paint, control, R3, Some(message))
+    activatable(&paint, clickable(lifted, Some(message.clone())), R3, Some(message))
 }
 
 pub const ROW_HEIGHT: f32 = 52.0;
@@ -902,6 +907,82 @@ pub fn disclosure<'a, M: 'a>(paint: &Paint, value: Option<String>) -> Element<'a
     line.push(icon(Icon::Right, 12.0, paint.fg_3())).into()
 }
 
+struct Inert<'a, M> {
+    content: Element<'a, M>,
+    enabled: bool,
+}
+
+#[derive(Default)]
+struct Unfocused(bool);
+
+struct Unfocusable<'a>(&'a mut dyn Operation);
+
+impl Operation for Unfocusable<'_> {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+        self.0.traverse(&mut |operation| operate(&mut Unfocusable(operation)));
+    }
+
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle) {
+        self.0.container(id, bounds);
+    }
+
+    fn scrollable(
+        &mut self, id: Option<&Id>, bounds: Rectangle, content: Rectangle, translation: Vector,
+        state: &mut dyn operation::Scrollable,
+    ) {
+        self.0.scrollable(id, bounds, content, translation, state);
+    }
+
+    fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+        self.0.text(id, bounds, text);
+    }
+
+    fn custom(&mut self, id: Option<&Id>, bounds: Rectangle, state: &mut dyn std::any::Any) {
+        self.0.custom(id, bounds, state);
+    }
+}
+
+impl<M> Widget<M, Theme, Renderer> for Inert<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Unfocused>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Unfocused::default())
+    }
+
+    forward!(content: children, diff, size, size_hint, layout, draw, mouse_interaction, overlay<M>);
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        let content = self.content.as_widget_mut();
+        if self.enabled {
+            content.operate(&mut tree.children[0], layout, renderer, operation);
+        } else {
+            content.operate(&mut tree.children[0], layout, renderer, &mut Unfocusable(operation));
+        }
+    }
+
+    fn update(
+        &mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
+        clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle,
+    ) {
+        let content = self.content.as_widget_mut();
+        let Unfocused(unfocused) = tree.state.downcast_mut();
+        if !std::mem::replace(unfocused, !self.enabled) && !self.enabled {
+            let mut unfocus = operation::focusable::unfocus();
+            content.operate(&mut tree.children[0], layout, renderer, &mut unfocus);
+        }
+        let typed = matches!(
+            event,
+            Event::Keyboard(keyboard::Event::KeyPressed { .. } | keyboard::Event::KeyReleased { .. })
+                | Event::InputMethod(_)
+        );
+        if self.enabled || !typed {
+            content.update(&mut tree.children[0], event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+    }
+}
+
 #[must_use]
 pub fn inert<'a, M: 'a>(paint: &Paint, enabled: bool, content: impl Into<Element<'a, M>>) -> Element<'a, M> {
     let content = content.into();
@@ -912,7 +993,7 @@ pub fn inert<'a, M: 'a>(paint: &Paint, enabled: bool, content: impl Into<Element
             .style(move |_| style::rounded(Color { a: veil.a * level.get(), ..veil }, glide_theme::shape::R1))
     });
     let cover: Element<'a, M> = if enabled { cover.into() } else { iced::widget::opaque(cover) };
-    stack![content, cover].into()
+    stack![Element::new(Inert { content, enabled }), cover].into()
 }
 
 pub const TABLE_HEADER: f32 = 32.0;
@@ -1064,6 +1145,67 @@ mod tests {
         let [title, description] = content.children() else { panic!("header has a title and description") };
         assert!(description.bounds().y >= title.bounds().y + title.size().height);
         assert!(description.size().width <= 220.0);
+    }
+
+    #[test]
+    fn an_inert_control_loses_and_refuses_the_focus_but_stays_findable() {
+        #[derive(Default)]
+        struct Seen {
+            grabs: bool,
+            focusable: usize,
+            focused: usize,
+            named: bool,
+        }
+        impl Operation for Seen {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, id: Option<&Id>, _: Rectangle) {
+                self.named |= id == Some(&Id::new("row"));
+            }
+            fn focusable(&mut self, _: Option<&Id>, _: Rectangle, state: &mut dyn operation::Focusable) {
+                if self.grabs {
+                    state.focus();
+                }
+                self.focusable += 1;
+                self.focused += usize::from(state.is_focused());
+            }
+        }
+        let paint = Paint::new(glide_theme::Appearance::Dark, glide_theme::Accent::Blue);
+        let renderer = Renderer::Secondary(iced_tiny_skia::Renderer::new(iced::Font::DEFAULT, iced::Pixels(14.0)));
+        let view = |enabled: bool| {
+            let switch = super::super::switch(&paint, false, Some(|on| on));
+            inert(&paint, enabled, container(switch).id("row"))
+        };
+        let limits = layout::Limits::new(Size::ZERO, Size::new(200.0, 60.0));
+        let mut tree = Tree::new(view(true));
+        let mut pass = |enabled: bool, operation: &mut dyn Operation| {
+            let mut element = view(enabled);
+            tree.diff(&element);
+            let node = element.as_widget_mut().layout(&mut tree, &renderer, &limits);
+            let layout = Layout::new(&node);
+            let mut messages = Vec::new();
+            element.as_widget_mut().update(
+                &mut tree,
+                &Event::Window(iced::window::Event::RedrawRequested(std::time::Instant::now())),
+                layout,
+                mouse::Cursor::Unavailable,
+                &renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Shell::new(&mut messages),
+                &Rectangle::with_size(Size::new(200.0, 60.0)),
+            );
+            element.as_widget_mut().operate(&mut tree, layout, &renderer, operation);
+        };
+        let seen = |enabled: bool, pass: &mut dyn FnMut(bool, &mut dyn Operation)| {
+            let mut seen = Seen::default();
+            pass(enabled, &mut seen);
+            (seen.focusable, seen.focused, seen.named)
+        };
+        pass(true, &mut Seen { grabs: true, ..Seen::default() });
+        assert_eq!(seen(true, &mut pass), (1, 1, true));
+        assert_eq!(seen(false, &mut pass), (0, 0, true), "greyed out: no stop for Tab, yet a search can scroll to it");
+        assert_eq!(seen(true, &mut pass), (1, 0, true), "the focus did not wait under the veil");
     }
 
     #[test]

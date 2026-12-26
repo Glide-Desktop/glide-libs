@@ -254,6 +254,31 @@ impl OutsetShadow {
         buf_width >= self.side && buf_height >= self.side
     }
 
+    #[must_use]
+    pub fn template(&self) -> (&[u8], i32) {
+        (&self.pixels, self.side)
+    }
+
+    #[must_use]
+    pub fn slices(&self, buf_width: i32, buf_height: i32) -> Option<[([i32; 4], [i32; 4]); 8]> {
+        if !self.fits(buf_width, buf_height) {
+            return None;
+        }
+        let (split, tail) = (self.split, self.side - self.split - 1);
+        let parts = |length: i32| {
+            [
+                ((0, split), (0, split)),
+                ((split, 1), (split, length - self.side + 1)),
+                ((split + 1, tail), (length - tail, tail)),
+            ]
+        };
+        let (columns, rows) = (parts(buf_width), parts(buf_height));
+        Some([(0, 0), (1, 0), (2, 0), (0, 1), (2, 1), (0, 2), (1, 2), (2, 2)].map(|(column, row): (usize, usize)| {
+            let (((sx, sw), (x, w)), ((sy, sh), (y, h))) = (columns[column], rows[row]);
+            ([sx, sy, sw, sh], [x, y, w, h])
+        }))
+    }
+
     pub fn compose(&self, buf: &mut [u8], buf_width: i32, buf_height: i32) -> bool {
         let (Ok(width), Ok(height)) = (usize::try_from(buf_width), usize::try_from(buf_height)) else {
             return false;
@@ -399,6 +424,26 @@ mod tests {
         draw_inset_border(&mut empty, 40, 20, 2.0, 4.0, Color([0.0, 1.0, 0.0, 1.0]));
         assert_eq!(pixel(&empty, 40, 20, 10)[3], 0);
         assert!(pixel(&empty, 40, 1, 10)[3] > 0);
+    }
+
+    #[test]
+    fn the_eight_slices_cover_what_compose_draws_around_the_window() {
+        let shadow = OutsetShadow::new(20, &[black(4.0, 16.0, 1.0)], 1.0, RED, 8.0, Some(8.0));
+        let (template, side) = shadow.template();
+        let (width, height) = (side + 37, side + 11);
+        let mut composed = vec![0u8; (width * height * 4) as usize];
+        assert!(shadow.compose(&mut composed, width, height));
+        let mut sliced = vec![0u8; composed.len()];
+        for ([sx, sy, sw, sh], [x, y, w, h]) in shadow.slices(width, height).expect("a window larger than the template")
+        {
+            for (at_x, at_y) in (0..h).flat_map(|row| (0..w).map(move |column| (column, row))) {
+                let source = pixel(template, side, sx + at_x.min(sw - 1), sy + at_y.min(sh - 1));
+                let offset = (((y + at_y) * width + x + at_x) * 4) as usize;
+                sliced[offset..offset + 4].copy_from_slice(&source);
+            }
+        }
+        assert!(sliced == composed, "the ninth slice is the punched window and stays clear");
+        assert!(shadow.slices(side - 1, height).is_none());
     }
 
     #[test]

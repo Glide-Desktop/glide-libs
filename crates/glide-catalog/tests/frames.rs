@@ -38,7 +38,7 @@ fn run<M>(mut element: Element<'_, M>, renderer: &Renderer, limit: Duration) -> 
             &mut shell,
             &Rectangle::with_size(SIZE),
         );
-        let asked = shell.redraw_request() == window::RedrawRequest::NextFrame;
+        let asked = shell.redraw_request() != window::RedrawRequest::Wait;
         if shell.is_layout_invalid() {
             node = element.as_widget_mut().layout(&mut tree, renderer, &layout::Limits::new(Size::ZERO, SIZE));
         }

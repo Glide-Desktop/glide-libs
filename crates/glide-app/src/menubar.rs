@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_channel::mpsc::{UnboundedReceiver, UnboundedSender, unbounded};
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::protocol::{wl_registry, wl_surface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle};
 use wayland_protocols_plasma::appmenu::client::{org_kde_kwin_appmenu, org_kde_kwin_appmenu_manager};
 use zbus::wire::StructureBuilder;
 use zbus::{OwnedVariant, Structure, Variant};
@@ -457,6 +457,17 @@ impl Dispatch<wl_registry::WlRegistry, ()> for Registration {
 wayland_client::delegate_noop!(Registration: ignore org_kde_kwin_appmenu_manager::OrgKdeKwinAppmenuManager);
 wayland_client::delegate_noop!(Registration: ignore org_kde_kwin_appmenu::OrgKdeKwinAppmenu);
 
+struct Announced;
+
+wayland_client::delegate_noop!(Announced: ignore wl_registry::WlRegistry);
+
+fn announcements() -> Option<EventQueue<Announced>> {
+    let connection = Connection::connect_to_env().ok()?;
+    let queue = connection.new_event_queue();
+    connection.display().get_registry(&queue.handle(), ());
+    Some(queue)
+}
+
 fn register(handles: Handles, bus: String, shown: Shown) -> Result<(), String> {
     if handles.display == 0 || handles.surface == 0 {
         return Err("no wayland window".into());
@@ -473,9 +484,18 @@ fn register(handles: Handles, bus: String, shown: Shown) -> Result<(), String> {
     let qh = queue.handle();
     connection.display().get_registry(&qh, ());
     let mut state = Registration { shown, surface, bus, manager: None, menu: None };
+    let mut announced = announcements();
     loop {
-        if let Err(error) = queue.blocking_dispatch(&mut state) {
+        let read = match &mut announced {
+            Some(announced) => queue.roundtrip(&mut state).and_then(|_| {
+                connection.flush()?;
+                announced.blocking_dispatch(&mut Announced)
+            }),
+            None => queue.blocking_dispatch(&mut state),
+        };
+        if let Err(error) = read {
             state.release();
+            let _ = connection.flush();
             return Err(error.to_string());
         }
         if state.shown.events.is_closed() {

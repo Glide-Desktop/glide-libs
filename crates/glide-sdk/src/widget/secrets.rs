@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::hash::{Hash as _, Hasher as _};
 
 use glide_iced::Paint;
 use glide_iced::style::{self, R2, R3, SP1, SP2, SP3, SP4};
@@ -15,6 +16,7 @@ use iced::{Alignment, Border, Color, Element, Fill, Font, Length, Padding, Point
 use iced::{Size as Extent, Theme, mouse};
 
 use super::buttons::{Size, Tone, button, sized_icon_button};
+use super::controls::{Sketch, colour_bits};
 use super::feedback::{Severity, badge, dot};
 use super::focus::focusable;
 use super::{Icon, Wrapping, mix, text};
@@ -507,7 +509,7 @@ impl<'a, M: Clone + 'a> CodeInput<'a, M> {
             capture = capture.on_submit(submit);
         }
         let (_, height, _) = size.extent();
-        stack![cells, container(capture).height(height + 2.0 * HALO).width(Fill)].into()
+        stack![cells, container(super::resting_caret(capture)).height(height + 2.0 * HALO).width(Fill)].into()
     }
 }
 
@@ -635,37 +637,43 @@ pub const QR_QUIET: usize = 4;
 
 struct Qr {
     paint: Paint,
-    modules: QrModules,
+    data: String,
 }
 
 impl<M> canvas::Program<M> for Qr {
-    type State = ();
+    type State = Sketch;
 
-    fn draw(&self, (): &(), renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let total = self.modules.side + QR_QUIET * 2;
-        let unit = (bounds.width.min(bounds.height) / total as f32).floor().max(1.0);
-        let offset = ((bounds.width.min(bounds.height) - unit * total as f32) / 2.0).floor();
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), self.paint.card_bg());
-        let ink = self.paint.fg_1();
-        for y in 0..self.modules.side {
-            for x in 0..self.modules.side {
-                if self.modules.dark(x, y) {
-                    let at = Point::new(offset + (x + QR_QUIET) as f32 * unit, offset + (y + QR_QUIET) as f32 * unit);
-                    frame.fill_rectangle(at, Extent::new(unit, unit), ink);
+    fn draw(
+        &self, sketch: &Sketch, renderer: &Renderer, _: &Theme, bounds: Rectangle, _: mouse::Cursor,
+    ) -> Vec<Geometry> {
+        let mut hasher = std::hash::DefaultHasher::new();
+        self.data.hash(&mut hasher);
+        let data = hasher.finish();
+        let (paper, ink) = (self.paint.card_bg(), self.paint.fg_1());
+        let mut key = vec![f32::from_bits(data as u32), f32::from_bits((data >> 32) as u32)];
+        key.extend([paper, ink].into_iter().flat_map(colour_bits));
+        sketch.draw(renderer, bounds.size(), &key, |frame| {
+            let Some(modules) = QrModules::encode(&self.data) else { return };
+            let total = modules.side + QR_QUIET * 2;
+            let unit = (bounds.width.min(bounds.height) / total as f32).floor().max(1.0);
+            let offset = ((bounds.width.min(bounds.height) - unit * total as f32) / 2.0).floor();
+            frame.fill_rectangle(Point::ORIGIN, bounds.size(), paper);
+            for y in 0..modules.side {
+                for x in 0..modules.side {
+                    if modules.dark(x, y) {
+                        let at =
+                            Point::new(offset + (x + QR_QUIET) as f32 * unit, offset + (y + QR_QUIET) as f32 * unit);
+                        frame.fill_rectangle(at, Extent::new(unit, unit), ink);
+                    }
                 }
             }
-        }
-        vec![frame.into_geometry()]
+        })
     }
 }
 
 #[must_use]
 pub fn qr_code<'a, M: 'a>(paint: &Paint, data: &str, side: f32) -> Element<'a, M> {
-    match QrModules::encode(data) {
-        Some(modules) => surface(Qr { paint: *paint, modules }).width(side).height(side).into(),
-        None => Space::new().width(side).height(side).into(),
-    }
+    surface(Qr { paint: *paint, data: data.to_owned() }).width(side).height(side).into()
 }
 
 #[must_use]

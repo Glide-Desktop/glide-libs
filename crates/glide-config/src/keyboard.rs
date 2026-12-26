@@ -131,7 +131,9 @@ impl SystemKeyboard {
             "us-acentos" => Some(("us", "intl")),
             "dvorak" => Some(("us", "dvorak")),
             "colemak" => Some(("us", "colemak")),
-            "trf" => Some(("tr", "f")),
+            "fr-bepo" => Some(("fr", "bepo")),
+            "fr-bepo-latin9" => Some(("fr", "bepo_latin9")),
+            "trf" | "tr_f-latin5" | "trf-fggiod" => Some(("tr", "f")),
             "jp106" => Some(("jp", "")),
             "bg_pho-utf8" => Some(("bg", "phonetic")),
             _ => None,
@@ -330,6 +332,10 @@ EndSection
         let expect = |layout: &str, variant: &str| (layout.to_string(), variant.to_string());
         assert_eq!(pick("de-latin1"), expect("de", ""));
         assert_eq!(pick("de-latin1-nodeadkeys"), expect("de", "nodeadkeys"));
+        assert_eq!(pick("fr-bepo"), expect("fr", "bepo"));
+        assert_eq!(pick("fr-bepo-latin9"), expect("fr", "bepo_latin9"));
+        assert_eq!(pick("tr_f-latin5"), expect("tr", "f"));
+        assert_eq!(pick("trf-fgGIod"), expect("tr", "f"));
         assert_eq!(pick("sk-qwertz"), expect("sk", ""));
         assert_eq!(pick("sk-qwerty"), expect("sk", "qwerty"));
         assert_eq!(pick("uk"), expect("gb", ""));

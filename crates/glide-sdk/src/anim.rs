@@ -559,6 +559,8 @@ impl Default for Clock {
     }
 }
 
+pub(crate) const STEADY_FRAME: Duration = Duration::from_millis(33);
+
 pub struct Spin<'a, M> {
     content: Element<'a, M>,
     period: Duration,
@@ -594,11 +596,11 @@ impl<M> Widget<M, Theme, Renderer> for Spin<'_, M> {
         &mut self, tree: &mut Tree, event: &Event, layout: Layout<'_>, cursor: mouse::Cursor, renderer: &Renderer,
         clipboard: &mut dyn Clipboard, shell: &mut Shell<'_, M>, viewport: &Rectangle,
     ) {
-        if matches!(event, Event::Window(window::Event::RedrawRequested(_)))
+        if let Event::Window(window::Event::RedrawRequested(now)) = event
             && !motion::is_disabled()
             && viewport.intersects(&layout.bounds())
         {
-            shell.request_redraw();
+            shell.request_redraw_at(*now + STEADY_FRAME);
         }
         self.content.as_widget_mut().update(
             &mut tree.children[0],

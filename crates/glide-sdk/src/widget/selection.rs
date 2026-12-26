@@ -11,13 +11,13 @@ use iced::advanced::renderer::{self, Quad, Renderer as _};
 use iced::advanced::widget::{Operation, Tree, Widget, tree};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::keyboard::key::Named;
-use iced::widget::{Column, Row, Space, button, container, mouse_area, row};
+use iced::widget::{Column, Row, Space, button, container, row};
 use iced::{
     Alignment, Border, Color, Element, Event, Fill, Length, Padding, Rectangle, Renderer, Shadow, Theme, Vector, mouse,
     window,
 };
 
-use super::controls::{Check, mark};
+use super::controls::{Check, clickable, mark};
 use super::focus::{activatable, focusable};
 use super::{Icon, Wrapping, icon, mix, text};
 use crate::anim::{Motion, Speed, animate};
@@ -581,7 +581,7 @@ pub fn page_dots<'a, M: Clone + 'a>(
                 .style(move |_| style::rounded(color, R_ROUND))
         });
         let target = container(dot).padding(Padding::from([SP1, 3.0]));
-        mouse_area(target).on_release(on_select(index)).interaction(mouse::Interaction::Pointer).into()
+        clickable(target, Some(on_select(index)))
     });
     let options: Vec<(usize, ())> = (0..count).map(|index| (index, ())).collect();
     let row = Row::with_children(dots).align_y(Alignment::Center);
@@ -623,8 +623,7 @@ pub fn swatch<'a, M: Clone + 'a>(
     })
     .scale(|value| 1.0 + 0.32 * value * (1.0 - value));
     let Some(message) = message else { return swatch.into() };
-    let control = mouse_area(swatch).on_release(message.clone()).interaction(mouse::Interaction::Pointer);
-    activatable(&paint, control, side / 2.0 + 3.0, Some(message))
+    activatable(&paint, clickable(swatch, Some(message.clone())), side / 2.0 + 3.0, Some(message))
 }
 
 pub const SWATCH: f32 = 24.0;
@@ -641,12 +640,7 @@ fn labelled<'a, M: Clone + 'a>(
     let color = if enabled { paint.fg_1() } else { paint.fg_4() };
     let content = row![mark, text(label, TextStyle::CALL).color(color)].spacing(SP2).align_y(Alignment::Center);
     match message {
-        Some(message) => activatable(
-            paint,
-            mouse_area(content).on_release(message.clone()).interaction(mouse::Interaction::Pointer),
-            R1,
-            Some(message),
-        ),
+        Some(message) => activatable(paint, clickable(content, Some(message.clone())), R1, Some(message)),
         None => content.into(),
     }
 }

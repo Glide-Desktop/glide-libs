@@ -71,14 +71,14 @@ pub use focus::{Focus, RING, focusable};
 pub use form::{action_bar, boxed_input, form_row, hint_line, key_values, sheet};
 pub use gallery::{
     CoverCard, CropRect, DIAL_HEIGHT, DIAL_WIDTH, FILM_CURRENT, FILM_THUMB, GLASS, GLASS_BUTTON, GLASS_INK, HISTOGRAM,
-    STAGE, Tile, adjust_slider, checkerboard, cover_card, crop_overlay, dial_value, exif_strip, film_thumb,
-    format_badge, glass, glass_button, glass_circle, glass_divider, glass_icon, glass_label, glass_style, histogram,
-    photo_tile, straighten_dial,
+    STAGE, Tile, adjust_slider, checkerboard, cover_card, crop_overlay, crop_overlay_with, dial_value, exif_strip,
+    film_thumb, format_badge, glass, glass_button, glass_circle, glass_divider, glass_icon, glass_label, glass_style,
+    histogram, photo_tile, straighten_dial, straighten_dial_with,
 };
 pub use inputs::{
     Validity, bare_text_area_style, field, field_with, hinted_search_input, inline_field, inline_style, input_style,
-    password_field, search_field, search_input, secret_input, secret_input_with, sized_search_input, stepper,
-    text_area_style, text_field, validated_field,
+    password_field, resting_caret, search_field, search_input, secret_input, secret_input_with, sized_search_input,
+    stepper, text_area_style, text_field, validated_field,
 };
 pub use insight::{
     FACT_LABEL, Fact, Glance, INFO_BUTTON, Issue, Stage, applies_chip, choice_tiles, fact_grid, info_button, kv_grid,

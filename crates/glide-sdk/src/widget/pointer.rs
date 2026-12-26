@@ -16,6 +16,21 @@ struct ZoomState {
     pixels: f32,
 }
 
+impl ZoomState {
+    fn step(&mut self, delta: mouse::ScrollDelta) -> i8 {
+        match delta {
+            mouse::ScrollDelta::Lines { y: 0.0, .. } => 0,
+            mouse::ScrollDelta::Lines { y, .. } => y.signum() as i8,
+            mouse::ScrollDelta::Pixels { y, .. } => {
+                self.pixels += y;
+                let whole = (self.pixels / PIXELS_PER_STEP).trunc();
+                self.pixels -= whole * PIXELS_PER_STEP;
+                whole.clamp(-1.0, 1.0) as i8
+            }
+        }
+    }
+}
+
 pub fn context_area<'a, Message>(
     content: impl Into<Element<'a, Message>>, on_right_press: impl Fn(Point) -> Message + 'a,
 ) -> ContextArea<'a, Message> {
@@ -53,17 +68,9 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for ContextArea<'_, M
             && zoom.modifiers.command()
             && cursor.is_over(layout.bounds())
         {
-            let step = match delta {
-                mouse::ScrollDelta::Lines { y, .. } => y.signum(),
-                mouse::ScrollDelta::Pixels { y, .. } => {
-                    zoom.pixels += y;
-                    let whole = (zoom.pixels / PIXELS_PER_STEP).trunc();
-                    zoom.pixels -= whole * PIXELS_PER_STEP;
-                    whole.signum()
-                }
-            };
-            if step != 0.0 {
-                shell.publish(on_zoom(step as i8));
+            let step = zoom.step(*delta);
+            if step != 0 {
+                shell.publish(on_zoom(step));
             }
             shell.capture_event();
             return;
@@ -110,16 +117,20 @@ impl<T> Operation<T> for Reveal {
         if id != Some(&self.target) {
             return;
         }
-        let offset = translation.y;
-        let target = if self.top < offset {
-            self.top
-        } else if self.bottom > offset + bounds.height {
-            self.bottom - bounds.height
-        } else {
-            return;
-        };
-        state.scroll_to(iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(target.max(0.0)) });
+        scroll_into(state, bounds, translation, self.top, self.bottom);
     }
+}
+
+pub(super) fn scroll_into(state: &mut dyn Scrollable, bounds: Rectangle, translation: Vector, top: f32, bottom: f32) {
+    let offset = translation.y;
+    let target = if top < offset {
+        top
+    } else if bottom > offset + bounds.height {
+        bottom - bounds.height
+    } else {
+        return;
+    };
+    state.scroll_to(iced::widget::scrollable::AbsoluteOffset { x: None, y: Some(target.max(0.0)) });
 }
 
 pub fn reveal<T: Send + 'static>(target: Id, top: f32, bottom: f32) -> Task<T> {
@@ -132,6 +143,18 @@ mod tests {
     use iced::Size;
     use iced::advanced::layout;
     use iced::widget::{Space, mouse_area};
+
+    #[test]
+    fn a_touchpad_zooms_a_step_only_after_enough_travel() {
+        let mut zoom = ZoomState::default();
+        let pixels = |y: f32| mouse::ScrollDelta::Pixels { x: 0.0, y };
+        assert_eq!(zoom.step(pixels(5.0)), 0);
+        assert_eq!(zoom.step(pixels(55.0)), 1);
+        assert_eq!(zoom.step(pixels(-59.0)), 0);
+        assert_eq!(zoom.step(pixels(-1.0)), -1);
+        assert_eq!(zoom.step(mouse::ScrollDelta::Lines { x: 1.0, y: 0.0 }), 0, "a sideways wheel does not zoom");
+        assert_eq!(zoom.step(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }), -1);
+    }
 
     #[test]
     fn right_press_reaches_context_area_after_child_captures_it() {

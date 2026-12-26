@@ -275,6 +275,10 @@ impl<M> Toast<M> {
         now.saturating_duration_since(self.at) >= TOAST
     }
 
+    pub(crate) fn falls_at(&self) -> Instant {
+        self.at + TOAST.saturating_sub(motion::t2())
+    }
+
     #[must_use]
     pub fn animating(&self, now: Instant) -> bool {
         let progress = self.progress(now);

@@ -30,6 +30,9 @@ struct Registration {
 
 type Windows = HashMap<u32, Registration>;
 
+#[derive(Clone, Default)]
+pub struct Registered(Arc<Mutex<Windows>>);
+
 pub const MAX_WINDOWS_PER_CLIENT: usize = 256;
 
 fn lock(windows: &Mutex<Windows>) -> std::sync::MutexGuard<'_, Windows> {
@@ -163,59 +166,32 @@ impl Registrar {
     async fn window_unregistered(emitter: &SignalEmitter<'_>, window_id: u32) -> zbus::Result<()>;
 }
 
-pub fn serve(connection: &glide_bus::Connection, sink: Sink) -> anyhow::Result<()> {
-    let windows: Arc<Mutex<Windows>> = Arc::default();
-    let registrar = Registrar {
-        windows: windows.clone(),
-        generations: AtomicU64::new(0),
-        sink: sink.clone(),
-        connection: connection.clone(),
-    };
+pub fn serve(connection: &glide_bus::Connection, sink: Sink, Registered(windows): &Registered) -> anyhow::Result<()> {
+    lock(windows).clear();
+    let registrar =
+        Registrar { windows: windows.clone(), generations: AtomicU64::new(0), sink, connection: connection.clone() };
     connection.object_server().at(REGISTRAR_PATH, registrar)?;
     let reply = connection.request_name_with_flags(REGISTRAR_NAME, RequestNameFlags::DO_NOT_QUEUE)?;
     if !matches!(reply, RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner) {
         let _ = connection.object_server().remove::<Registrar, _>(REGISTRAR_PATH);
         anyhow::bail!("{REGISTRAR_NAME} already has an owner ({reply:?}), so Glide gets no registrations");
     }
-    watch_owners(connection, windows, sink);
     Ok(())
 }
 
-fn watch_owners(connection: &glide_bus::Connection, windows: Arc<Mutex<Windows>>, sink: Sink) {
-    let signals = glide_bus::fdo::DBusProxy::new(connection).and_then(|proxy| proxy.receive_name_owner_changed());
-    let signals = match signals {
-        Ok(signals) => signals,
-        Err(err) => {
-            tracing::debug!("registered menus will not follow vanished clients: {err}");
-            return;
+pub fn forget(connection: &glide_bus::Connection, Registered(windows): &Registered, sink: &Sink, owner: &str) {
+    let gone = drop_owner(&mut lock(windows), sink, owner);
+    for window_id in gone {
+        let emitted = connection.emit_signal(
+            None::<()>,
+            REGISTRAR_PATH,
+            REGISTRAR_INTERFACE,
+            "WindowUnregistered",
+            &(window_id,),
+        );
+        if let Err(err) = emitted {
+            tracing::debug!("could not announce an unregistered window: {err}");
         }
-    };
-    let connection = connection.clone();
-    let spawned = std::thread::Builder::new().name("glide-appmenu-owners".into()).spawn(move || {
-        for signal in signals {
-            let Ok(args) = signal.args() else {
-                continue;
-            };
-            if args.new_owner().is_some() {
-                continue;
-            }
-            let gone = drop_owner(&mut lock(&windows), &sink, args.name().as_str());
-            for window_id in gone {
-                let emitted = connection.emit_signal(
-                    None::<()>,
-                    REGISTRAR_PATH,
-                    REGISTRAR_INTERFACE,
-                    "WindowUnregistered",
-                    &(window_id,),
-                );
-                if let Err(err) = emitted {
-                    tracing::debug!("could not announce an unregistered window: {err}");
-                }
-            }
-        }
-    });
-    if let Err(err) = spawned {
-        tracing::debug!("failed to spawn the registrar owner watcher: {err}");
     }
 }
 

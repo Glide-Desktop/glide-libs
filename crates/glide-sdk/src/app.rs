@@ -245,10 +245,13 @@ impl<M: Clone> Shell<M> {
 
     fn animating(&self) -> bool {
         let now = Instant::now();
-        self.toast.as_ref().is_some_and(|toast| toast.animating(now))
-            || self.popup.as_ref().is_some_and(|popup| popup.reveal.is_animating(motion::t2()))
+        self.toast.as_ref().is_some_and(|toast| toast.animating(now) || now >= toast.falls_at())
+            || self
+                .popup
+                .as_ref()
+                .is_some_and(|popup| !popup.reveal.is_open() || popup.reveal.is_animating(motion::t2()))
             || self.dialog.as_ref().is_some_and(|dialog| dialog.reveal.is_animating(motion::t2()))
-            || self.closing.as_ref().is_some_and(|dialog| dialog.reveal.is_animating(motion::t2()))
+            || self.closing.is_some()
     }
 
     fn settle(&mut self) {
@@ -271,6 +274,8 @@ impl<M: Clone> Shell<M> {
 
 pub trait App: Sized + 'static {
     type Message: Clone + Send + std::fmt::Debug + 'static;
+
+    const KEY_RELEASES: bool = false;
 
     fn new(shell: &mut Shell<Self::Message>) -> (Self, Task<Self::Message>);
 
@@ -426,6 +431,7 @@ impl<A: App> Host<A> {
     fn update(&mut self, event: Event<A::Message>) -> Task<Event<A::Message>> {
         let quiet = matches!(event, Event::Frame | Event::Tick);
         let task = self.handle(event);
+        self.shell.settle();
         if !quiet {
             self.refresh_menus();
         }
@@ -438,7 +444,7 @@ impl<A: App> Host<A> {
     }
 
     fn wake_for_toast(&mut self) -> Task<Event<A::Message>> {
-        let fall = self.shell.toast.as_ref().map(|toast| toast.at + overlay::TOAST.saturating_sub(motion::t2()));
+        let fall = self.shell.toast.as_ref().map(Toast::falls_at);
         if fall == self.shell.toast_wake {
             return Task::none();
         }
@@ -491,10 +497,7 @@ impl<A: App> Host<A> {
                 }
                 Task::none()
             }
-            Event::Frame => {
-                self.shell.settle();
-                Task::none()
-            }
+            Event::Frame => Task::none(),
             Event::Key(event, captured) => self.on_key(&event, captured),
             Event::Handles(handles) => {
                 self.handles = handles;
@@ -751,6 +754,7 @@ impl<A: App> Host<A> {
     fn subscription(&self) -> Subscription<Event<A::Message>> {
         let mut subscriptions = vec![
             iced::event::listen_with(|event, status, _| match event {
+                iced::Event::Keyboard(keyboard::Event::KeyReleased { .. }) if !A::KEY_RELEASES => None,
                 iced::Event::Keyboard(event) => Some(Event::Key(event, status == iced::event::Status::Captured)),
                 iced::Event::Window(iced::window::Event::Focused) => Some(Event::Window(Action::Focused(true))),
                 iced::Event::Window(iced::window::Event::Unfocused) => Some(Event::Window(Action::Focused(false))),
@@ -760,11 +764,13 @@ impl<A: App> Host<A> {
                 _ => None,
             }),
             iced::window::close_requests().map(|_| Event::CloseRequested),
-            iced::time::every(TICK).map(|_| Event::Tick),
             Subscription::run(glide_app::look_changes).map(Event::Look),
             Subscription::run(look::settings_changes).map(Event::Settings),
             self.app.subscription().map(Event::App),
         ];
+        if self.shell.look.appearance_schedule {
+            subscriptions.push(iced::time::every(TICK).map(|_| Event::Tick));
+        }
         if self.shell_look.is_none() {
             subscriptions.push(Subscription::run(look::motion_changes).map(Event::Motion));
         }
@@ -1103,6 +1109,47 @@ mod tests {
         let _ = host.update(press(Key::Character("q".into()), keyboard::key::Code::KeyQ, keyboard::Modifiers::empty()));
         let _ = host.update(Event::Key(keyboard::Event::ModifiersChanged(keyboard::Modifiers::SHIFT), false));
         assert_eq!(host.app.keys, 2);
+    }
+
+    #[test]
+    fn a_dialog_and_a_menu_closed_without_motion_leave_no_layer_behind() {
+        let mut host = host();
+        host.shell.dialog(Dialog::new("Unsaved", "").cancel("Cancel"));
+        host.shell.close_dialog();
+        host.open_bar(0);
+        for reveal in [
+            host.shell.closing.as_mut().map(|dialog| &mut dialog.reveal),
+            host.shell.popup.as_mut().map(|popup| &mut popup.reveal),
+        ] {
+            let reveal = reveal.expect("a layer");
+            *reveal = glide_ui::Reveal::open_now();
+            reveal.close(Duration::ZERO);
+        }
+        assert!(host.shell.animating(), "both layers still have to be taken away");
+        let _ = host.update(Event::Popup(menu::Event::Dismiss));
+        assert!(host.shell.closing.is_none() && host.shell.popup.is_none());
+        assert!(!host.shell.animating());
+    }
+
+    #[test]
+    fn frames_keep_coming_until_every_closed_layer_is_gone() {
+        let mut host = host();
+        let _ = host.update(Event::App(Message::Edit));
+        let _ = host.update(Event::CloseRequested);
+        host.shell.close_dialog();
+        std::thread::sleep(motion::t2());
+        assert!(host.shell.animating(), "the closing dialog still has to be taken away");
+        let _ = host.update(Event::Frame);
+        assert!(host.shell.closing.is_none() && !host.shell.animating());
+        host.shell.toast("Saved");
+        if let Some(toast) = &mut host.shell.toast
+            && let Some(at) = toast.at.checked_sub(overlay::TOAST)
+        {
+            toast.at = at;
+            assert!(host.shell.animating(), "an expired toast asks for the frame that removes it");
+            let _ = host.update(Event::Frame);
+            assert!(host.shell.toast.is_none());
+        }
     }
 
     #[test]

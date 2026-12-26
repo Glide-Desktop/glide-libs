@@ -137,16 +137,22 @@ impl Follower<'_> {
     }
 }
 
+const SESSION_STATE: [&str; 2] = ["Locked", "ActiveWorkspace"];
+
 fn changed_properties(message: &zbus::Message) -> bool {
     let header = message.header();
     header.message_type() == zbus::message::Type::Signal
         && header.path().is_some_and(|path| path.as_str() == PATH)
         && header.interface().is_some_and(|interface| interface.as_str() == PROPERTIES)
         && header.member().is_some_and(|member| member.as_str() == "PropertiesChanged")
-        && message
-            .body()
-            .deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>()
-            .is_ok_and(|(interface, _, _)| interface == INTERFACE)
+        && message.body().deserialize::<(String, HashMap<String, OwnedVariant>, Vec<String>)>().is_ok_and(
+            |(interface, changed, invalidated)| {
+                interface == INTERFACE
+                    && (changed.is_empty()
+                        || !invalidated.is_empty()
+                        || changed.keys().any(|name| !SESSION_STATE.contains(&name.as_str())))
+            },
+        )
 }
 
 fn follow(connection: &glide_bus::Connection, sender: &UnboundedSender<Look>) -> zbus::Result<()> {
@@ -220,6 +226,21 @@ mod tests {
         assert_eq!(look.icon_theme.as_deref(), Some("Papirus"));
         assert!(look.locked);
         assert_eq!(look.active_workspace, 2);
+    }
+
+    #[test]
+    fn a_workspace_switch_or_a_lock_does_not_ask_for_the_look_again() {
+        let signal = |changed: &[&str], invalidated: &[&str]| {
+            let changed: HashMap<&str, Variant<'_>> = changed.iter().map(|name| (*name, Variant::from(true))).collect();
+            let message = zbus::Message::signal(PATH, PROPERTIES, "PropertiesChanged")
+                .build(&(INTERFACE, changed, invalidated))
+                .expect("a signal");
+            changed_properties(&message)
+        };
+        assert!(!signal(&["Locked"], &[]));
+        assert!(!signal(&["Locked", "ActiveWorkspace"], &[]));
+        assert!(signal(&["ActiveWorkspace", "Accent"], &[]));
+        assert!(signal(&[], &["Appearance"]));
     }
 
     #[test]

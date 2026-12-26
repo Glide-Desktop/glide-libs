@@ -110,6 +110,7 @@ pub struct Painter<'r> {
     grid: Grid,
     corners: Radius,
     run: String,
+    run_width: usize,
     run_at: Span,
     run_style: (Color, Font),
     background: Option<(Span, Color, bool)>,
@@ -126,6 +127,7 @@ impl<'r> Painter<'r> {
             grid,
             corners,
             run: String::new(),
+            run_width: 0,
             run_at: Span::new(0, 0, 0),
             run_style: (Color::TRANSPARENT, metrics.font),
             background: None,
@@ -192,20 +194,22 @@ impl<'r> Painter<'r> {
     pub fn flush(&mut self) {
         let trimmed = self.run.trim_end().len();
         if trimmed > 0 {
+            let width = self.run_width - self.run[trimmed..].chars().count();
             self.run.truncate(trimmed);
             let content = std::mem::take(&mut self.run);
-            let span = Span { width: content.chars().count(), ..self.run_at };
+            let span = Span { width, ..self.run_at };
             let (color, font) = self.run_style;
             self.text(content, span, color, font, true);
         }
         self.run.clear();
+        self.run_width = 0;
     }
 
     pub fn glyph(&mut self, at: Span, glyph: char, color: Color, font: Font) {
         let style = (color, font);
         let continues = !self.run.is_empty()
             && self.run_at.row == at.row
-            && self.run_at.column + self.run.chars().count() == at.column
+            && self.run_at.column + self.run_width == at.column
             && self.run_style == style;
         if !continues {
             self.flush();
@@ -216,6 +220,7 @@ impl<'r> Painter<'r> {
             self.run_style = style;
         }
         self.run.push(glyph);
+        self.run_width += 1;
     }
 
     pub fn symbol(&mut self, at: Span, glyph: char, color: Color) -> bool {

@@ -1,9 +1,15 @@
+use std::ffi::CString;
+use std::fs::File;
 use std::future::Future;
+use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use hyper_util::rt::TokioIo;
+use tokio::io::unix::AsyncFd;
 use tokio::net::UnixStream;
 use tonic::transport::{Channel, Endpoint, Uri};
 use tower::service_fn;
@@ -27,6 +33,8 @@ const SLOW: Duration = Duration::from_mins(1);
 const INTERACTIVE: Duration = Duration::from_mins(15);
 const FIRST_RETRY: Duration = Duration::from_secs(1);
 const LAST_RETRY: Duration = Duration::from_secs(10);
+const ABSENT_RETRY: Duration = Duration::from_mins(1);
+const ARRIVAL_SETTLES: Duration = Duration::from_millis(200);
 
 fn runtime() -> Result<&'static tokio::runtime::Runtime, Error> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
@@ -144,6 +152,7 @@ impl Drop for Watch {
 #[derive(Clone)]
 pub struct Daemon {
     client: DaemonServiceClient<Channel>,
+    socket: PathBuf,
 }
 
 impl std::fmt::Debug for Daemon {
@@ -160,14 +169,14 @@ impl Daemon {
     pub fn at(path: &Path) -> Result<Self, Error> {
         let runtime = runtime()?;
         let _context = runtime.enter();
-        let path = path.to_path_buf();
+        let (path, socket) = (path.to_path_buf(), path.to_path_buf());
         let channel = Endpoint::from_static("http://[::]:0")
             .connect_timeout(Duration::from_secs(3))
             .connect_with_connector_lazy(service_fn(move |_: Uri| {
                 let path = path.clone();
                 async move { Ok::<_, std::io::Error>(TokioIo::new(UnixStream::connect(path).await?)) }
             }));
-        Ok(Self { client: DaemonServiceClient::new(channel) })
+        Ok(Self { client: DaemonServiceClient::new(channel), socket })
     }
 
     fn call<T, F, Fut>(&self, limit: Duration, request: F) -> Result<T, Error>
@@ -495,8 +504,8 @@ impl Daemon {
     pub fn watch(&self, sink: impl Fn(Feed) + Send + Sync + 'static) -> Result<Watch, Error> {
         let runtime = runtime()?;
         let sink: Arc<dyn Fn(Feed) + Send + Sync> = Arc::new(sink);
-        let status = runtime.spawn(watch_status(self.client.clone(), Arc::clone(&sink)));
-        let events = runtime.spawn(watch_events(self.client.clone(), sink));
+        let status = runtime.spawn(watch_status(self.client.clone(), self.socket.clone(), Arc::clone(&sink)));
+        let events = runtime.spawn(watch_events(self.client.clone(), self.socket.clone(), sink));
         Ok(Watch { tasks: vec![status, events] })
     }
 }
@@ -527,7 +536,46 @@ impl FeedMode {
     }
 }
 
-async fn watch_status(mut client: DaemonServiceClient<Channel>, sink: Arc<dyn Fn(Feed) + Send + Sync>) {
+fn arrivals(socket: &Path) -> std::io::Result<AsyncFd<File>> {
+    let directory = CString::new(socket.parent().unwrap_or(Path::new("/")).as_os_str().as_bytes())?;
+    // SAFETY: inotify_init1 takes only flags and returns a new descriptor or an error.
+    let descriptor = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+    if descriptor < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the kernel just handed out this descriptor and nothing else owns it.
+    let descriptor = unsafe { OwnedFd::from_raw_fd(descriptor) };
+    let changes = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_ATTRIB;
+    // SAFETY: the descriptor is live and the path is a NUL-terminated string that outlives the call.
+    if unsafe { libc::inotify_add_watch(descriptor.as_raw_fd(), directory.as_ptr(), changes) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the file owns the inotify descriptor and is never replaced, so it stays open while it is registered.
+    Ok(unsafe { AsyncFd::register(File::from(descriptor)) }?)
+}
+
+async fn answers(socket: &Path) {
+    let Ok(arrivals) = arrivals(socket) else { return std::future::pending().await };
+    while UnixStream::connect(socket).await.is_err() {
+        let Ok(mut ready) = arrivals.readable().await else { return std::future::pending().await };
+        tokio::time::sleep(ARRIVAL_SETTLES).await;
+        while arrivals.get_ref().read(&mut [0; 4096]).is_ok_and(|count| count > 0) {}
+        ready.clear_ready();
+    }
+}
+
+async fn rest(socket: &Path, feed: FeedMode, delay: Duration, failure: Option<&Error>) -> Duration {
+    if feed == FeedMode::Stream && delay == LAST_RETRY && failure.is_some_and(Error::is_unavailable) {
+        let back = tokio::time::timeout(ABSENT_RETRY, answers(socket)).await.is_ok();
+        return if back { FIRST_RETRY } else { LAST_RETRY };
+    }
+    tokio::time::sleep(feed.pause(delay)).await;
+    if feed == FeedMode::Stream { (delay * 2).min(LAST_RETRY) } else { delay }
+}
+
+async fn watch_status(
+    mut client: DaemonServiceClient<Channel>, socket: PathBuf, sink: Arc<dyn Fn(Feed) + Send + Sync>,
+) {
     let mut delay = FIRST_RETRY;
     let mut unavailable = false;
     let mut feed = FeedMode::Stream;
@@ -583,10 +631,7 @@ async fn watch_status(mut client: DaemonServiceClient<Channel>, sink: Arc<dyn Fn
         if before == FeedMode::Stream && feed == FeedMode::Poll {
             continue;
         }
-        tokio::time::sleep(feed.pause(delay)).await;
-        if feed == FeedMode::Stream {
-            delay = (delay * 2).min(LAST_RETRY);
-        }
+        delay = rest(&socket, feed, delay, failure.as_ref()).await;
     }
 }
 
@@ -628,7 +673,9 @@ async fn poll_events(client: &mut DaemonServiceClient<Channel>) -> Result<Vec<Ev
     }
 }
 
-async fn watch_events(mut client: DaemonServiceClient<Channel>, sink: Arc<dyn Fn(Feed) + Send + Sync>) {
+async fn watch_events(
+    mut client: DaemonServiceClient<Channel>, socket: PathBuf, sink: Arc<dyn Fn(Feed) + Send + Sync>,
+) {
     let mut delay = FIRST_RETRY;
     let mut outage: Option<SystemTime> = None;
     let mut feed = FeedMode::Stream;
@@ -682,10 +729,7 @@ async fn watch_events(mut client: DaemonServiceClient<Channel>, sink: Arc<dyn Fn
         if before == FeedMode::Stream && feed == FeedMode::Poll {
             continue;
         }
-        tokio::time::sleep(feed.pause(delay)).await;
-        if feed == FeedMode::Stream {
-            delay = (delay * 2).min(LAST_RETRY);
-        }
+        delay = rest(&socket, feed, delay, failure.as_ref()).await;
     }
 }
 
@@ -757,6 +801,31 @@ mod tests {
         assert_eq!(FeedMode::Poll.pause(LAST_RETRY), POLL_INTERVAL);
         assert_eq!(FeedMode::Poll.pause(FIRST_RETRY), POLL_INTERVAL);
         assert_eq!(FeedMode::Stream.pause(Duration::from_secs(4)), Duration::from_secs(4));
+    }
+
+    #[test]
+    fn a_daemon_that_starts_after_a_long_absence_is_noticed_at_once() {
+        let directory = std::env::temp_dir().join(format!("glide-netbird-arrival-{}", std::process::id()));
+        std::fs::create_dir_all(&directory).expect("a directory");
+        let socket = directory.join("netbird.sock");
+        let _ = std::fs::remove_file(&socket);
+        let path = socket.clone();
+        let waiting = runtime()
+            .expect("runtime")
+            .spawn(async move { rest(&path, FeedMode::Stream, LAST_RETRY, Some(&Error::Unavailable)).await });
+        std::thread::sleep(Duration::from_millis(100));
+        std::fs::write(directory.join("other"), "").expect("a file");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!waiting.is_finished(), "another file in the directory is not the daemon");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).expect("a socket");
+        let started = std::time::Instant::now();
+        while !waiting.is_finished() && started.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(waiting.is_finished());
+        let next = runtime().expect("runtime").block_on(waiting).expect("task");
+        assert_eq!(next, FIRST_RETRY);
+        let _ = std::fs::remove_dir_all(&directory);
     }
 
     fn stamped(id: &str, stamp: Option<SystemTime>) -> Event {

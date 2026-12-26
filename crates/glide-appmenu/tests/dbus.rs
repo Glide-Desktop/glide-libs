@@ -9,7 +9,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -335,25 +335,108 @@ fn about_to_show_calls(log: &Log) -> usize {
     log.lock().expect("log").iter().filter(|line| line.ends_with(":about-to-show")).count()
 }
 
-#[test]
-fn a_layout_update_refreshes_without_asking_about_to_show_again() {
-    let Some(server) = session() else { return };
-    let log = Log::default();
-    server.object_server().at("/test/dbusmenu", FakeDbusMenu { log: log.clone() }).expect("dbusmenu");
-    let bus = server.unique_name().expect("unique name").to_string();
+struct RevisedMenu {
+    revision: Arc<AtomicUsize>,
+    log: Log,
+}
 
-    let Some((handle, rx)) = client() else { return };
-    handle.watch(Source::DbusMenu { bus, path: "/test/dbusmenu".into() });
-    next_menu(&rx);
+#[zbus::interface(name = "com.canonical.dbusmenu")]
+impl RevisedMenu {
+    fn get_layout(
+        &self, _parent: i32, _depth: i32, _names: Vec<String>,
+    ) -> (u32, (i32, HashMap<String, OwnedVariant>, Vec<OwnedVariant>)) {
+        let label = format!("File {}", self.revision.load(Ordering::SeqCst));
+        (1, (0, HashMap::new(), vec![node(1, entry(&[("label", owned(label.as_str()))]), Vec::new())]))
+    }
+
+    fn about_to_show(&self, id: i32) -> bool {
+        self.log.lock().expect("log").push(format!("{id}:about-to-show"));
+        false
+    }
+}
+
+#[test]
+fn a_layout_update_refreshes_without_asking_about_to_show_again_and_only_news_is_delivered() {
+    let bus = private_bus();
+    let server = bus.connect();
+    let (log, revision) = (Log::default(), Arc::new(AtomicUsize::new(1)));
+    let menu = RevisedMenu { revision: Arc::clone(&revision), log: log.clone() };
+    server.object_server().at("/test/dbusmenu", menu).expect("dbusmenu");
+    let source = dbusmenu_source(&server, "/test/dbusmenu");
+    let (handle, rx) = private_client(&bus, false);
+    let updated = || {
+        server
+            .emit_signal(None::<()>, "/test/dbusmenu", "com.canonical.dbusmenu", "LayoutUpdated", &(1u32, 0i32))
+            .expect("signal");
+    };
+
+    handle.watch(source.clone());
+    assert_eq!(menu_of(&rx, &source)[0].label, "File 1");
     assert_eq!(about_to_show_calls(&log), 1, "the first fetch primes each top-level menu");
 
-    for revision in 2..5u32 {
-        server
-            .emit_signal(None::<()>, "/test/dbusmenu", "com.canonical.dbusmenu", "LayoutUpdated", &(revision, 0i32))
-            .expect("signal");
-        next_menu(&rx);
+    for next in 2..5 {
+        updated();
+        assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "an unchanged menu is not delivered again");
+        revision.store(next, Ordering::SeqCst);
+        updated();
+        assert_eq!(menu_of(&rx, &source)[0].label, format!("File {next}"));
     }
     assert_eq!(about_to_show_calls(&log), 1, "a refresh must not provoke another layout update");
+}
+
+struct CountedMenus {
+    starts: Arc<AtomicUsize>,
+}
+
+#[zbus::interface(name = "org.gtk.Menus")]
+impl CountedMenus {
+    fn start(&self, groups: Vec<u32>) -> Vec<(u32, u32, Vec<HashMap<String, OwnedVariant>>)> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        FakeMenus.start(groups)
+    }
+
+    fn end(&self, _groups: Vec<u32>) {}
+}
+
+struct SwitchedAction {
+    on: Arc<AtomicBool>,
+}
+
+#[zbus::interface(name = "org.gtk.Actions")]
+impl SwitchedAction {
+    fn describe_all(&self) -> HashMap<String, (bool, Signature, Vec<OwnedVariant>)> {
+        HashMap::from([("wrap".into(), (true, Signature::Unit, vec![owned(self.on.load(Ordering::SeqCst))]))])
+    }
+}
+
+#[test]
+fn a_changed_action_state_is_read_again_without_fetching_the_menus() {
+    let bus = private_bus();
+    let server = bus.connect();
+    let (starts, on) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicBool::new(true)));
+    let objects = server.object_server();
+    objects.at("/test/menubar", CountedMenus { starts: Arc::clone(&starts) }).expect("menus");
+    objects.at("/test/window", SwitchedAction { on: Arc::clone(&on) }).expect("actions");
+    let source = Source::Gtk {
+        bus: server.unique_name().expect("unique name").to_string(),
+        menubar: "/test/menubar".into(),
+        app: None,
+        window: Some("/test/window".into()),
+    };
+    let (handle, rx) = private_client(&bus, false);
+    handle.watch(source.clone());
+    assert_eq!(menu_of(&rx, &source)[0].children[1].toggle, Toggle::Check(true));
+    let fetched = starts.load(Ordering::SeqCst);
+
+    on.store(false, Ordering::SeqCst);
+    server.emit_signal(None::<()>, "/test/window", "org.gtk.Actions", "Changed", &()).expect("signal");
+    assert_eq!(menu_of(&rx, &source)[0].children[1].toggle, Toggle::Check(false));
+    assert_eq!(starts.load(Ordering::SeqCst), fetched, "the menus did not change");
+
+    on.store(true, Ordering::SeqCst);
+    server.emit_signal(None::<()>, "/test/menubar", "org.gtk.Menus", "Changed", &()).expect("signal");
+    assert_eq!(menu_of(&rx, &source)[0].children[1].toggle, Toggle::Check(true));
+    assert!(starts.load(Ordering::SeqCst) > fetched, "a changed menu is fetched again");
 }
 
 #[test]
